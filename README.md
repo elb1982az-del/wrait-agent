@@ -43,8 +43,10 @@ flowchart TD
 Execution loop:
 
 1. Read scope from YAML (`allowed:` list of IPs / CIDRs).
-2. Ask the free OpenCode model for the next command — **or** use a pre-written playbook when one
-   matches (zero LLM tokens).
+2. Use the local full chain (`core.py`) for web/full-chain objectives — `nmap`, `nikto`, `nuclei`,
+   `katana`, `subfinder`, `ffuf` all run through the bridge with zero LLM tokens. Other objectives
+   ask the free OpenCode model for the next command; if it errors or stalls, the app finishes the
+   remaining chain locally instead of stopping.
 3. Validate: target inside scope, tool in allowlist, no shell operators, no destructive patterns.
 4. If **dry-run** is ON (default), preview the command on screen and execute nothing.
 5. Otherwise run it through a plain `subprocess` call with `shell=False` and audit the output.
@@ -69,6 +71,8 @@ Execution loop:
 - **History compression** (`history.py`) — older steps are summarized, recent steps kept verbatim.
 - **Local CVE matching** (`cve.py`) — known banners are handled offline, no model call.
 - **Pre-written playbooks** (`playbooks.py`) — common chains skip LLM reasoning entirely.
+- **Automatic full chain** (`core.py`) — the whole six-tool chain runs through the Python
+  subprocess bridge without an external driver, and resumes locally on model timeout.
 
 ## Build
 

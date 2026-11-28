@@ -24,6 +24,18 @@ NH_TOOL_ROOT = "/data/local/nhsystem/kali-arm64/usr/bin"
 BRIDGE_ONLY_TOOLS = {
     "responder-ng", "subfinder", "httpx", "nuclei", "ffuf", "katana", "ligolo-ng",
 }
+FULL_CHAIN = (
+    "nmap -sV -T4 {target}",
+    "nikto -h {target}",
+    "nuclei -u http://{target}",
+    "katana -u http://{target}",
+    "subfinder -d {target}",
+    "ffuf -u http://{target}/FUZZ -w /usr/share/wordlists/rockyou.txt "
+    "-maxtime 45 -t 20 -mc 200,204,301,302,307,401,403,500",
+)
+FULL_CHAIN_KEYWORDS = (
+    "full chain", "all tools", "every tool", "complete chain", "run everything",
+)
 
 PLAN_PROMPT = """Wraith authorized-planning mode. Target IP: {target}. Scope: {scope}.
 Tools available: {schemas}
@@ -82,6 +94,7 @@ class Agent:
         self.max_steps = max_steps
         self.client = client or OpenCodeClient(relay_dir=base_dir)
         self.history_lines: List[str] = []
+        self.executed: List[str] = []
 
     def emit(self, level: str, message: str, silent: bool = False, **detail) -> None:
         line = "[{}] {}".format(level.upper(), message)
@@ -111,6 +124,19 @@ class Agent:
             return
 
         playbook_name, steps = playbooks.match(self.objective)
+        lowered = self.objective.lower()
+        wants_full_chain = any(token in lowered for token in FULL_CHAIN_KEYWORDS)
+        # Web objectives and explicit "full chain" objectives must complete the
+        # whole chain locally through the bridge, never depend on model turns.
+        if wants_full_chain or playbook_name == "quick_web":
+            self.emit("info", "full chain selected (no LLM tokens)")
+            commands = self._full_chain(target)
+            if self.dry_run:
+                self._preview(commands, target)
+            else:
+                self._sequential(commands, target)
+            return
+
         if steps:
             self.emit("info", "playbook {} selected (no LLM tokens)".format(playbook_name))
             commands = [step.format(target=target) for step in steps]
@@ -149,6 +175,24 @@ class Agent:
             return argv
         return [os.path.join(NH_TOOL_ROOT, os.path.basename(argv[0]))] + argv[1:]
 
+    @staticmethod
+    def _full_chain(target: str) -> List[str]:
+        return [step.format(target=target) for step in FULL_CHAIN]
+
+    def _remaining_chain(self, target: str) -> List[str]:
+        """Chain tools that have not run yet, identified by executable name."""
+        done = {command.split()[0] for command in self.executed if command.split()}
+        return [command for command in self._full_chain(target)
+                if command.split()[0] not in done]
+
+    def _finish_chain(self, target: str, step: int, reason: str) -> None:
+        """Complete the local chain when the model cannot supply further steps."""
+        remaining = self._remaining_chain(target)
+        if not remaining:
+            return
+        self.emit("warn", "{}; continuing full chain locally".format(reason))
+        self._sequential(remaining, target, start_step=step + 1)
+
     def _preview(self, commands: List[str], target: str) -> None:
         for index, command in enumerate(commands, 1):
             ok, reason, argv, _ = validator.validate(command, self.networks)
@@ -165,6 +209,7 @@ class Agent:
             session = self.client.create_session("wraith-agent")
         except OpenCodeError as exc:
             self.emit("error", "model unavailable: {}".format(exc))
+            self._finish_chain(target, 0, "model unavailable")
             return
         for step in range(1, self.max_steps + 1):
             if self.stop_event.is_set():
@@ -183,21 +228,31 @@ class Agent:
                 reply = self.client.prompt(session, prompt)
             except OpenCodeError as exc:
                 self.emit("error", "model error: {}".format(exc))
+                self._finish_chain(target, step, "model error")
                 return
             if reply.strip().upper() == "DONE":
-                self.emit("info", "model reported objective complete")
+                remaining = self._remaining_chain(target)
+                if remaining:
+                    self.emit("info", "model reported objective complete; finishing full chain")
+                    self._sequential(remaining, target, start_step=step + 1)
+                else:
+                    self.emit("info", "model reported objective complete")
                 return
             commands = extract_commands(reply, limit=1)
             if not commands:
-                self.emit("warn", "no usable command at step {}; stopping".format(step))
+                self.emit("warn", "no usable command at step {}".format(step))
+                self._finish_chain(target, step, "no usable command")
                 return
             output = self._execute_step(commands[0], target, step)
             if output is None:
                 return
             self.history_lines.append("step {}: {}\noutput: {}".format(step, commands[0], output[:800]))
+        self._finish_chain(target, self.max_steps, "model steps exhausted")
 
-    def _sequential(self, commands: List[str], target: str, from_playbook: bool = False) -> None:
-        for step, command in enumerate(commands, 1):
+    def _sequential(self, commands: List[str], target: str,
+                    from_playbook: bool = False, start_step: int = 1) -> None:
+        for offset, command in enumerate(commands):
+            step = start_step + offset
             if self.stop_event.is_set():
                 self.emit("info", "stop requested")
                 return
@@ -220,6 +275,7 @@ class Agent:
             self.emit("error", "step {} failed: {}".format(step, output),
                       command=command, allowed=False, target=target)
             return None
+        self.executed.append(command)
         self.emit("success", "step {} completed".format(step), command=command, allowed=True, target=target)
         self.emit("output", output[:4000], silent=True, command=command,
                   output=output, allowed=True, target=target)

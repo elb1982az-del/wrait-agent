@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
 from wraith import audit, core, cve, history, playbooks, scope, tools, validator
 from wraith.core import extract_commands
-from wraith.opencode_client import OpenCodeClient
+from wraith.opencode_client import OpenCodeClient, OpenCodeError
 
 
 class ScopeTests(unittest.TestCase):
@@ -318,6 +318,68 @@ class ToolNoteTests(unittest.TestCase):
              mock.patch.object(core.os, "access", return_value=True):
             note = self.agent._tool_note(self._argv("katana"))
         self.assertEqual(note, " using root bridge tool katana")
+
+
+class ExecutionLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp.name
+        self.addCleanup(self._restore_home)
+        self.networks, _ = scope.parse_scope("45.33.32.156")
+
+    def _restore_home(self):
+        if self.old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self.old_home
+
+    def test_full_chain_validates(self):
+        commands = core.Agent._full_chain("45.33.32.156")
+        self.assertEqual(len(commands), 6)
+        for command in commands:
+            ok, reason, _, _ = validator.validate(command, self.networks)
+            self.assertTrue(ok, "{}: {}".format(command, reason))
+
+    def test_web_objective_runs_chain_without_model(self):
+        lines = []
+        client = mock.Mock()
+        client.create_session.side_effect = AssertionError("model must not be called")
+        agent = core.Agent("http://scanme.nmap.org", self.networks, self.tmp.name,
+                           dry_run=True, log=lines.append, client=client)
+        agent.run()
+        joined = "\n".join(lines)
+        self.assertIn("full chain selected", joined)
+        for tool in ("nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf"):
+            self.assertIn(tool, joined)
+        client.create_session.assert_not_called()
+
+    def test_model_timeout_falls_back_to_full_chain(self):
+        lines = []
+        client = mock.Mock()
+        client.create_session.return_value = "s_test"
+        client.prompt.side_effect = OpenCodeError("timed out waiting for assistant reply")
+        agent = core.Agent("Follow-up authorized steps", self.networks, self.tmp.name,
+                           dry_run=False, log=lines.append, client=client)
+        with mock.patch.object(agent, "_execute_step", side_effect=lambda c, t, s: "ok") as execute:
+            agent.run()
+        commands = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual([command.split()[0] for command in commands],
+                         ["nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf"])
+
+    def test_stop_event_prevents_fallback(self):
+        lines = []
+        client = mock.Mock()
+        client.create_session.return_value = "s_test"
+        client.prompt.side_effect = OpenCodeError("timed out")
+        stop = threading.Event()
+        stop.set()
+        agent = core.Agent("Follow-up authorized steps", self.networks, self.tmp.name,
+                           dry_run=False, log=lines.append, stop_event=stop, client=client)
+        with mock.patch.object(agent, "_execute_step", side_effect=lambda c, t, s: "ok") as execute:
+            agent.run()
+        execute.assert_not_called()
 
 
 if __name__ == "__main__":
