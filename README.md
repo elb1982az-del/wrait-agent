@@ -42,7 +42,8 @@ flowchart TD
 
 Execution loop:
 
-1. Read scope from YAML (`allowed:` list of IPs / CIDRs).
+1. Read scope from YAML (`allowed:` list of IPs / CIDRs / domains). Domains are resolved to IPv4 on
+   load and on each validation, then rewritten to the checked IP before execution.
 2. Use the local full chain (`core.py`) for web/full-chain objectives — `nmap`, `nikto`, `nuclei`,
    `katana`, `subfinder`, `ffuf`, `ligolo-ng`, `responder-ng` all run through the bridge with zero
    LLM tokens. Other objectives ask the free OpenCode model for the next command; if it errors or
@@ -58,7 +59,7 @@ Execution loop:
 
 | Control | Where | Behaviour |
 | --- | --- | --- |
-| Scope validation | `wraith/scope.py`, `validator.py` | Only literal IPs inside configured CIDRs pass. External targets are rejected. |
+| Scope validation | `wraith/scope.py`, `validator.py` | IPs/CIDRs and domains accepted; domains resolve to IPv4, must land inside configured scope, and are rewritten to that IP before execution. |
 | Command allowlist | `wraith/validator.py` | Only `nmap`, `nikto`, `hydra`, `chisel`, `sqlmap`, `responder-ng`, `subfinder`, `httpx`, `nuclei`, `ffuf`, `katana`, `ligolo-ng`. |
 | Responder-NG guardrails | `wraith/validator.py` | Requires an in-scope `-i`/`-e` IPv4 and an allowed interface (`wlan0`–`wlan3`, `eth0`, `eth1`, `usb0`, `usb1`); blocks `-I ALL`, DHCP/DHCPv6/RDNSS/DNSSL, IPv6, proxy and auth-downgrade flags. |
 | Destructive filter | `wraith/validator.py` | Blocks `rm -rf`, `mkfs`, `dd`, `sudo`, `su`, pipes, redirects, command substitution, shells. |
@@ -98,6 +99,8 @@ PYTHONPATH=app/src/main/python python3.11 -m unittest discover -s tests -v
 - APK package: `com.wraith.agent`
 - Internal files: `scope.yaml`, `wraith.log`, `wraith_audit.db`
 - LLM endpoint: `http://127.0.0.1:49374` (OpenCode server already running on the device)
+- Scope domains are resolved through the root bridge DNS relay (`wraith/dns.py`) because the
+  Chaquopy resolver cannot reach Android's netd; results are cached and rewritten to IPv4.
 - Default free model: `opencode/big-pickle`
 - Tools are **not** bundled — Wraith calls NetHunter's own `nmap`, `nikto`, `hydra`, `chisel`, `sqlmap`,
   `responder-ng`, `subfinder`, `httpx`, `nuclei`, `ffuf`, `katana`, `ligolo-ng` binaries through the

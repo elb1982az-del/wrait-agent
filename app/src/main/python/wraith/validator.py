@@ -12,7 +12,7 @@ import re
 import shlex
 from typing import Iterable, List, Tuple
 
-from .scope import is_allowed
+from .scope import is_allowed, resolve_host, _looks_like_domain as looks_like_domain
 
 ALLOWED_TOOLS = {
     "nmap", "nikto", "hydra", "chisel", "sqlmap", "responder-ng",
@@ -82,33 +82,68 @@ def _validate_responder_flags(argv: List[str]) -> Tuple[bool, str]:
     return True, "allowed"
 
 
-def _extract_targets(argv: List[str]) -> List[str]:
-    """Pull literal IPv4 targets from IPs, host:port pairs and URLs."""
+def _host_parts(token: str) -> tuple:
+    """Split a token into prefix, host and suffix around its host value."""
+    prefix = ""
+    value = token
+    if "=" in token and token.startswith("-"):
+        prefix, value = token.split("=", 1)
+        prefix += "="
+
+    scheme = ""
+    if "://" in value:
+        scheme, value = value.split("://", 1)
+        scheme += "://"
+    userinfo = ""
+    if "@" in value:
+        userinfo, value = value.rsplit("@", 1)
+        userinfo += "@"
+    path = ""
+    for separator in ("/", "?", "#"):
+        if separator in value:
+            value, tail = value.split(separator, 1)
+            path = separator + tail
+            break
+
+    port = ""
+    if ":" in value and not value.startswith("["):
+        host, _, tail = value.rpartition(":")
+        if tail.isdigit():
+            value, port = host, ":" + tail
+    return prefix + scheme + userinfo, value, port + path
+
+
+def _resolve_targets(argv: List[str], networks, resolver=None) -> tuple:
+    """Resolve domain targets to IPv4 and rewrite argv to the checked IP."""
     targets: List[str] = []
+    rewritten: List[str] = []
     for token in argv:
-        candidate = token.split("=", 1)[-1]
-        if "://" in candidate:
-            candidate = candidate.split("://", 1)[1]
-        if "@" in candidate:
-            candidate = candidate.rsplit("@", 1)[1]
-        candidate = candidate.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-        if ":" in candidate:
-            host, _, port = candidate.rpartition(":")
-            if port.isdigit():
-                candidate = host
-        if not IP_RE.match(candidate):
-            continue
+        prefix, host, suffix = _host_parts(token)
         try:
-            ipaddress.ip_address(candidate)
-        except ValueError:
+            ipaddress.ip_address(host)
+            targets.append(host)
+            rewritten.append(token)
             continue
-        targets.append(candidate)
-    return targets
+        except ValueError:
+            pass
+        if not looks_like_domain(host):
+            rewritten.append(token)
+            continue
+        addresses = resolve_host(host, resolver=resolver)
+        if not all(is_allowed(address, networks, resolver=resolver)
+                   for address in addresses):
+            raise ValueError("target outside scope: {}".format(host))
+        targets.append(addresses[0])
+        rewritten.append(prefix + addresses[0] + suffix)
+    return rewritten, targets
 
 
-def validate(command: str, networks: Iterable[ipaddress._BaseNetwork]) -> Tuple[bool, str, List[str], List[str]]:
+def validate(command: str, networks: Iterable[ipaddress._BaseNetwork],
+             resolver=None) -> Tuple[bool, str, List[str], List[str]]:
     """Validate a generated command.
 
+    Domain targets are resolved to IPv4 and rewritten into ``argv``, so the
+    subprocess executes the same address that passed the scope gate.
     Returns ``(ok, reason, argv, targets)``.
     """
     raw = command.strip()
@@ -129,6 +164,12 @@ def validate(command: str, networks: Iterable[ipaddress._BaseNetwork]) -> Tuple[
     tool = os.path.basename(argv[0])
     if tool not in ALLOWED_TOOLS:
         return False, f"tool not allowlisted: {tool}", [], []
+
+    try:
+        argv, targets = _resolve_targets(argv, networks, resolver)
+    except ValueError as exc:
+        return False, str(exc), argv, []
+
     if tool == "responder-ng":
         flag_ok, flag_reason = _validate_responder_flags(argv)
         if not flag_ok:
@@ -139,11 +180,10 @@ def validate(command: str, networks: Iterable[ipaddress._BaseNetwork]) -> Tuple[
             if not any(token.startswith(prefix) for prefix in SAFE_PATH_PREFIXES):
                 return False, f"unsafe path: {token}", [], []
 
-    targets = _extract_targets(argv[1:])
     if not targets:
-        return False, "no literal IP target in scope format", argv, []
+        return False, "no IP or resolvable domain target in scope format", argv, []
     for target in targets:
-        if not is_allowed(target, networks):
+        if not is_allowed(target, networks, resolver=resolver):
             return False, f"target outside scope: {target}", argv, targets
 
     return True, "allowed", argv, targets

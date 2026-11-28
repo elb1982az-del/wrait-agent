@@ -231,6 +231,12 @@ class Agent:
                     command=command, allowed=True, target=target,
                 )
             ok, reason, argv, _ = validator.validate(command, self.networks)
+            if ok and argv != shlex.split(command):
+                self.emit(
+                    "info",
+                    "{}/{} target resolved: {}".format(index, len(commands), " ".join(argv)),
+                    command=command, allowed=True, target=target,
+                )
             note = self._tool_note(self._chroot_argv(argv)) if ok else ""
             self.emit(
                 "dry-run" if ok else "blocked",
@@ -317,6 +323,9 @@ class Agent:
             self.emit("blocked", "step {} rejected: {} :: {}".format(step, reason, command),
                       command=command, allowed=False, target=target)
             return None
+        if argv != shlex.split(command):
+            self.emit("info", "step {}: target resolved: {}".format(step, " ".join(argv)),
+                      command=command, allowed=True, target=target)
         runtime_argv = self._chroot_argv(argv)
         note = self._tool_note(runtime_argv)
         if note:

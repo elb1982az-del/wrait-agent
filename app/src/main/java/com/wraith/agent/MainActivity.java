@@ -51,12 +51,23 @@ public class MainActivity extends Activity {
         logFile = new File(getFilesDir(), "wraith.log");
 
         File scopeFile = new File(getFilesDir(), "scope.yaml");
-        if (!scopeFile.exists()) {
+        final String defaultScope = "allowed:\n  - 192.168.0.0/24\n";
+        String initialScope = defaultScope;
+        if (scopeFile.exists()) {
             try {
-                Files.write(scopeFile.toPath(), "allowed:\n  - 192.168.0.0/24\n".getBytes(StandardCharsets.UTF_8));
+                initialScope = new String(Files.readAllBytes(scopeFile.toPath()), StandardCharsets.UTF_8);
+            } catch (Exception ignored) {
+            }
+        } else {
+            try {
+                Files.write(scopeFile.toPath(), defaultScope.getBytes(StandardCharsets.UTF_8));
             } catch (Exception ignored) {
             }
         }
+        if (initialScope.trim().isEmpty()) {
+            initialScope = defaultScope;
+        }
+        final String scopeText = initialScope;
 
         if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -97,9 +108,10 @@ public class MainActivity extends Activity {
         objective.setHintTextColor(0xFF60727C);
         root.addView(field(objective));
 
-        root.addView(label("SCOPE (allowed IPs / CIDRs)", 12, ACCENT));
+        root.addView(label("SCOPE (IPs / CIDRs / domains)", 12, ACCENT));
         scope = new EditText(this);
-        scope.setText("allowed:\n  - 192.168.0.0/24");
+        scope.setText(scopeText);
+        scope.setHint("allowed:\n  - scanme.nmap.org");
         scope.setLines(3);
         scope.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         scope.setTypeface(Typeface.MONOSPACE);

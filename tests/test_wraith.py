@@ -12,12 +12,17 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
-from wraith import audit, core, cve, history, interfaces, playbooks, scope, tools, validator
+from wraith import audit, core, cve, dns, history, interfaces, playbooks, scope, tools, validator
 from wraith.core import extract_commands
 from wraith.opencode_client import OpenCodeClient, OpenCodeError
 
 
 class ScopeTests(unittest.TestCase):
+    def setUp(self):
+        scope.clear_dns_cache()
+        scope.clear_resolver_hook()
+        self.addCleanup(scope.clear_resolver_hook)
+
     def test_parse_scope(self):
         networks, errors = scope.parse_scope("# note\nallowed:\n  - 192.168.1.0/24\n  - 10.0.0.5\n")
         self.assertEqual(errors, [])
@@ -46,6 +51,37 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(len(networks), 2)
 
+    def test_domain_scope_entry_resolves_to_ipv4(self):
+        resolver = lambda name: ["45.33.32.156"]
+        networks, errors = scope.parse_scope(
+            "allowed:\n  - scanme.nmap.org\n", resolver=resolver)
+        self.assertEqual(errors, [])
+        self.assertEqual([str(n) for n in networks], ["45.33.32.156/32"])
+        self.assertTrue(scope.is_allowed("45.33.32.156", networks))
+
+    def test_domain_in_plain_scope_box(self):
+        networks, errors = scope.parse_scope(
+            "scanme.nmap.org", resolver=lambda name: ["45.33.32.156"])
+        self.assertEqual(errors, [])
+        self.assertEqual(scope.target_from_scope(networks), "45.33.32.156")
+
+    def test_unresolvable_domain_is_reported(self):
+        networks, errors = scope.parse_scope(
+            "allowed:\n  - nope.example.invalid\n", resolver=lambda name: [])
+        self.assertEqual(networks, [])
+        self.assertTrue(any("cannot resolve" in error for error in errors))
+
+    def test_resolver_hook_is_used_for_domain_scope(self):
+        scope.set_resolver_hook(lambda host: ["45.33.32.156"])
+        networks, errors = scope.parse_scope("scanme.nmap.org")
+        self.assertEqual(errors, [])
+        self.assertEqual(scope.target_from_scope(networks), "45.33.32.156")
+
+    def test_is_allowed_resolves_domain_target(self):
+        networks, _ = scope.parse_scope("45.33.32.156")
+        with mock.patch.object(scope, "resolve_host", return_value=["45.33.32.156"]):
+            self.assertTrue(scope.is_allowed("scanme.nmap.org", networks))
+
 
 class ValidatorTests(unittest.TestCase):
     networks, _ = scope.parse_scope("allowed:\n  - 192.168.1.0/24\n")
@@ -62,6 +98,32 @@ class ValidatorTests(unittest.TestCase):
 
     def test_out_of_scope(self):
         ok, reason, _, _ = self.check("nmap -sV 8.8.8.8")
+        self.assertFalse(ok)
+        self.assertIn("outside scope", reason)
+
+    def test_domain_target_is_resolved_and_rewritten(self):
+        networks, _ = scope.parse_scope("45.33.32.156")
+        with mock.patch.object(validator, "resolve_host",
+                               return_value=["45.33.32.156"]):
+            ok, reason, argv, targets = validator.validate(
+                "nmap -sV scanme.nmap.org", networks)
+        self.assertTrue(ok, reason)
+        self.assertEqual(argv[-1], "45.33.32.156")
+        self.assertEqual(targets, ["45.33.32.156"])
+
+    def test_domain_url_is_rewritten(self):
+        networks, _ = scope.parse_scope("45.33.32.156")
+        with mock.patch.object(validator, "resolve_host",
+                               return_value=["45.33.32.156"]):
+            ok, reason, argv, _ = validator.validate(
+                "nuclei -u http://scanme.nmap.org", networks)
+        self.assertTrue(ok, reason)
+        self.assertEqual(argv[2], "http://45.33.32.156")
+
+    def test_out_of_scope_domain_is_blocked(self):
+        networks, _ = scope.parse_scope("45.33.32.156")
+        with mock.patch.object(validator, "resolve_host", return_value=["8.8.8.8"]):
+            ok, reason, _, _ = validator.validate("nmap -sV scanme.nmap.org", networks)
         self.assertFalse(ok)
         self.assertIn("outside scope", reason)
 
@@ -361,6 +423,33 @@ class BridgeResponderTests(unittest.TestCase):
             prepared, selected, _ = self.module.prepare_responder_argv(argv)
         self.assertIsNone(prepared)
         self.assertIsNone(selected)
+
+    def test_bridge_answers_dns_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            request = os.path.join(tmp, "dns_request.json")
+            response = os.path.join(tmp, "dns_response.json")
+            with mock.patch.object(self.module, "DNS_REQUEST", request), \
+                 mock.patch.object(self.module, "DNS_RESPONSE", response), \
+                 mock.patch.object(self.module.wscope, "resolve_host",
+                                   return_value=["45.33.32.156"]):
+                self.module.run_dns({"id": "dns1", "host": "scanme.nmap.org"}, "dns1")
+            with open(response, "r", encoding="utf-8") as handle:
+                result = json.load(handle)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["addresses"], ["45.33.32.156"])
+
+
+class DnsRelayTests(unittest.TestCase):
+    def test_app_reads_dns_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            response = os.path.join(tmp, "dns_response.json")
+            with open(response, "w", encoding="utf-8") as handle:
+                json.dump({"id": "123-1.5", "ok": True,
+                           "addresses": ["45.33.32.156"]}, handle)
+            with mock.patch.object(dns.os, "getpid", return_value=123), \
+                 mock.patch.object(dns.time, "time", return_value=1.5):
+                addresses = dns.resolve("scanme.nmap.org", base_dir=tmp)
+        self.assertEqual(addresses, ["45.33.32.156"])
 
 
 class ToolNoteTests(unittest.TestCase):

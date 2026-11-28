@@ -11,7 +11,7 @@ import os
 import threading
 from typing import Dict
 
-from . import audit, scope
+from . import audit, dns, scope
 from .core import Agent
 
 _state: Dict[str, object] = {
@@ -30,6 +30,8 @@ def configure(base_dir: str, scope_path: str, log_path: str) -> str:
     os.makedirs(base_dir, exist_ok=True)
     os.environ["HOME"] = base_dir
     os.environ["OPENCODE_RELAY_DIR"] = base_dir
+    scope.clear_dns_cache()
+    scope.set_resolver_hook(lambda host: dns.resolve(host, base_dir=base_dir))
     _state["base"] = base_dir
     _state["scope_path"] = scope_path
     _state["log_path"] = log_path

@@ -47,6 +47,8 @@ REQUEST = os.path.join(APP_FILES, "bridge_request.json")
 STREAM = os.path.join(APP_FILES, "bridge_stream.txt")
 MODEL_REQUEST = os.path.join(APP_FILES, "model_request.json")
 MODEL_RESPONSE = os.path.join(APP_FILES, "model_response.json")
+DNS_REQUEST = os.path.join(APP_FILES, "dns_request.json")
+DNS_RESPONSE = os.path.join(APP_FILES, "dns_response.json")
 STOP_REQUEST = os.path.join(APP_FILES, "bridge_stop.json")
 ACTIVE: dict = {}
 ACTIVE_LOCK = threading.Lock()
@@ -190,6 +192,46 @@ def _opencode_request(method, path, body):
         return json.loads(response.read().decode("utf-8", errors="replace"))
 
 
+def write_relay_response(path, result, template_path):
+    """Write a file reply the app UID can read, atomically."""
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as out:
+            json.dump(result, out, separators=(",", ":"))
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            info = os.stat(template_path)
+            os.chown(tmp_path, info.st_uid, info.st_gid)
+        except OSError:
+            pass
+        try:
+            os.chmod(tmp_path, 0o666)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def run_dns(request, rid):
+    """Resolve a scope domain in the root namespace for the Android app."""
+    result = {"id": rid}
+    try:
+        host = str(request.get("host", "")).strip()
+        if not host or "/" in host or ":" in host:
+            raise ValueError("invalid DNS host")
+        result["addresses"] = wscope.resolve_host(host)
+        result["ok"] = True
+    except Exception as exc:
+        result["ok"] = False
+        result["error"] = str(exc)
+    write_relay_response(DNS_RESPONSE, result, DNS_REQUEST)
+
+
 def run_model(request, rid):
     result = {"id": rid}
     try:
@@ -251,6 +293,7 @@ def consume_stop_request():
 def watch_requests():
     last_id = None
     last_model_id = None
+    last_dns_id = None
     while True:
         consume_stop_request()
         try:
@@ -271,6 +314,15 @@ def watch_requests():
             if rid and rid != last_model_id:
                 last_model_id = rid
                 threading.Thread(target=run_model, args=(request, rid), daemon=True).start()
+        except Exception:
+            pass
+        try:
+            with open(DNS_REQUEST, "r", encoding="utf-8") as handle:
+                request = json.load(handle)
+            rid = request.get("id")
+            if rid and rid != last_dns_id:
+                last_dns_id = rid
+                threading.Thread(target=run_dns, args=(request, rid), daemon=True).start()
         except Exception:
             pass
         time.sleep(0.1)
