@@ -233,11 +233,18 @@ class Agent:
             return ""
         executable = argv[0]
         if executable.startswith(NH_TOOL_ROOT):
+            tool = os.path.basename(executable)
             if os.path.exists(executable):
                 return " using Kali chroot tool {}".format(executable)
-            tool = os.path.basename(executable)
             if tool in BRIDGE_ONLY_TOOLS:
                 return " using root bridge tool {}".format(tool)
+            # The root bridge resolves every tool to /usr/bin inside the Kali
+            # root filesystem. Devices without the NetHunter chroot directory
+            # still have the binaries there, so check that path before saying
+            # a tool is missing.
+            bridge_executable = os.path.join("/usr/bin", tool)
+            if os.path.isfile(bridge_executable) and os.access(bridge_executable, os.X_OK):
+                return " using Kali chroot tool {}".format(bridge_executable)
             return " {} missing in Kali chroot".format(tool)
         tool = os.path.basename(executable)
         path = ":".join(TOOL_PATHS) + ":" + os.environ.get("PATH", "")

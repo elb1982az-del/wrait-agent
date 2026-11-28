@@ -11,7 +11,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
-from wraith import audit, cve, history, playbooks, scope, tools, validator
+from wraith import audit, core, cve, history, playbooks, scope, tools, validator
 from wraith.core import extract_commands
 from wraith.opencode_client import OpenCodeClient
 
@@ -284,6 +284,40 @@ class OpenCodeClientTests(unittest.TestCase):
                 session_id = client.create_session("test")
             thread.join(timeout=5)
             self.assertEqual(session_id, "ses_test")
+
+
+class ToolNoteTests(unittest.TestCase):
+    def setUp(self):
+        self.agent = core.Agent(
+            "authorized test", [], "/tmp", dry_run=True,
+            log=lambda line: None, client=mock.Mock(),
+        )
+
+    @staticmethod
+    def _argv(tool):
+        return [os.path.join(core.NH_TOOL_ROOT, tool)]
+
+    def test_usr_bin_tool_is_not_reported_missing(self):
+        with mock.patch.object(core.os.path, "exists", return_value=False), \
+             mock.patch.object(core.os.path, "isfile", return_value=True), \
+             mock.patch.object(core.os, "access", return_value=True):
+            note = self.agent._tool_note(self._argv("hydra"))
+        self.assertIn("/usr/bin/hydra", note)
+        self.assertNotIn("missing", note)
+
+    def test_truly_missing_tool_still_reported(self):
+        with mock.patch.object(core.os.path, "exists", return_value=False), \
+             mock.patch.object(core.os.path, "isfile", return_value=False), \
+             mock.patch.object(core.os, "access", return_value=False):
+            note = self.agent._tool_note(self._argv("hydra"))
+        self.assertIn("missing in Kali chroot", note)
+
+    def test_bridge_only_note_unchanged(self):
+        with mock.patch.object(core.os.path, "exists", return_value=False), \
+             mock.patch.object(core.os.path, "isfile", return_value=True), \
+             mock.patch.object(core.os, "access", return_value=True):
+            note = self.agent._tool_note(self._argv("katana"))
+        self.assertEqual(note, " using root bridge tool katana")
 
 
 if __name__ == "__main__":
