@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
 from typing import Callable, List, Optional
 
-from . import audit, cve, history, playbooks, scope, tools, validator
+from . import audit, cve, history, interfaces, playbooks, scope, tools, validator
 from .opencode_client import OpenCodeClient, OpenCodeError
 
 TOOL_PATHS = (
@@ -181,6 +182,21 @@ class Agent:
     def _full_chain(target: str) -> List[str]:
         return [step.format(target=target) for step in FULL_CHAIN]
 
+    @staticmethod
+    def _responder_command(command: str) -> Optional[tuple]:
+        """Return ``(command, interface)``; ``None`` means no usable interface."""
+        try:
+            argv = shlex.split(command)
+        except ValueError:
+            return (command, "")
+        if not argv or os.path.basename(argv[0]) != "responder-ng":
+            return (command, "")
+        chosen, _ = interfaces.choose_interface()
+        if not chosen:
+            return None
+        prepared = interfaces.with_interface(argv, str(chosen["name"]))
+        return " ".join(shlex.quote(part) for part in prepared), str(chosen["name"])
+
     def _remaining_chain(self, target: str) -> List[str]:
         """Chain tools that have not run yet, identified by executable name."""
         done = {command.split()[0] for command in self.executed if command.split()}
@@ -196,7 +212,24 @@ class Agent:
         self._sequential(remaining, target, start_step=step + 1)
 
     def _preview(self, commands: List[str], target: str) -> None:
-        for index, command in enumerate(commands, 1):
+        for index, original in enumerate(commands, 1):
+            prepared = self._responder_command(original)
+            if prepared is None:
+                self.emit(
+                    "blocked",
+                    "{}/{} {} -> responder-ng skipped: no usable interface".format(
+                        index, len(commands), original),
+                    command=original, allowed=False, target=target,
+                )
+                continue
+            command, interface = prepared
+            if interface:
+                self.emit(
+                    "info",
+                    "{}/{} responder-ng interface check: {} (single-interface mode)".format(
+                        index, len(commands), interface),
+                    command=command, allowed=True, target=target,
+                )
             ok, reason, argv, _ = validator.validate(command, self.networks)
             note = self._tool_note(self._chroot_argv(argv)) if ok else ""
             self.emit(
@@ -262,6 +295,23 @@ class Agent:
                 return
 
     def _execute_step(self, command: str, target: str, step: int) -> Optional[str]:
+        original = command
+        prepared = self._responder_command(command)
+        if prepared is None:
+            self.emit(
+                "warn",
+                "step {}: responder-ng skipped: no usable interface; continuing chain".format(step),
+                command=original, allowed=False, target=target,
+            )
+            return ""
+        command, interface = prepared
+        if interface:
+            self.emit(
+                "info",
+                "step {}: responder-ng interface check: {} (single-interface mode)".format(
+                    step, interface),
+                command=command, allowed=True, target=target,
+            )
         ok, reason, argv, _ = validator.validate(command, self.networks)
         if not ok:
             self.emit("blocked", "step {} rejected: {} :: {}".format(step, reason, command),
@@ -277,6 +327,13 @@ class Agent:
             self.emit("error", "step {} failed: {}".format(step, output),
                       command=command, allowed=False, target=target)
             return None
+        if output.startswith("skipped:"):
+            self.executed.append(command)
+            self.emit("warn", "step {} {}".format(step, output),
+                      command=command, allowed=True, target=target)
+            self.emit("output", output, silent=True, command=command,
+                      output=output, allowed=True, target=target)
+            return output
         self.executed.append(command)
         self.emit("success", "step {} completed".format(step), command=command, allowed=True, target=target)
         self.emit("output", output[:4000], silent=True, command=command,
@@ -341,6 +398,7 @@ class Agent:
 
         collected: List[str] = []
         seen = set()
+        skipped = False
         deadline = time.time() + 900
         while time.time() < deadline:
             if self.stop_event.is_set():
@@ -366,13 +424,16 @@ class Agent:
                             continue
                         if not item.get("ok", True):
                             return "bridge rejected: {}".format(item.get("reason", "unknown"))
+                        if item.get("skipped"):
+                            skipped = True
                         if "line" in item:
                             text = str(item["line"])
                             collected.append(text)
                             if line_callback:
                                 line_callback(text)
                         elif item.get("done"):
-                            return "\n".join(collected).strip() or "(no output)"
+                            result = "\n".join(collected).strip() or "(no output)"
+                            return "skipped: " + result if skipped else result
             except FileNotFoundError:
                 pass
             except Exception as exc:

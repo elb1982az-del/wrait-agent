@@ -47,8 +47,8 @@ def _validate_responder_flags(argv: List[str]) -> Tuple[bool, str]:
     """Constrain Responder-NG to non-disruptive, IPv4-only, scoped runs."""
     blocked = {flag.lower() for flag in RESPONDER_BLOCKED_FLAGS}
     long_ip_flags = {"--ip", "--externalip"}
-    has_ip = False
-    has_interface = False
+    ip_count = 0
+    interface_count = 0
     for index, token in enumerate(argv[1:], 1):
         name = token.split("=", 1)[0]
         lowered = name.lower()
@@ -56,14 +56,14 @@ def _validate_responder_flags(argv: List[str]) -> Tuple[bool, str]:
             return False, "responder-ng unsafe flag: {}".format(token)
         is_ip_flag = name in RESPONDER_IP_FLAGS or lowered in long_ip_flags
         if is_ip_flag:
-            has_ip = True
+            ip_count += 1
             value = token.split("=", 1)[1] if "=" in token else ""
             if not value and index + 1 < len(argv):
                 value = argv[index + 1]
             if not value or "://" in value or not IP_RE.match(value):
                 return False, "responder-ng target must be a literal IPv4 address"
         if name in ("-I", "--interface") or lowered == "--interface":
-            has_interface = True
+            interface_count += 1
             value = token.split("=", 1)[1] if "=" in token else ""
             if not value and index + 1 < len(argv):
                 value = argv[index + 1]
@@ -71,10 +71,14 @@ def _validate_responder_flags(argv: List[str]) -> Tuple[bool, str]:
                 return False, "responder-ng interface ALL is not allowed"
             if value.lower() not in RESPONDER_INTERFACES:
                 return False, "responder-ng interface not allowed: {}".format(value)
-    if not has_interface:
+    if not interface_count:
         return False, "responder-ng requires an interface (-I wlan0/wlan1/wlan2)"
-    if not has_ip:
+    if interface_count > 1:
+        return False, "responder-ng requires single-interface mode"
+    if not ip_count:
         return False, "responder-ng requires an in-scope IPv4 target via -i/-e"
+    if ip_count > 1:
+        return False, "responder-ng requires a single target IP"
     return True, "allowed"
 
 

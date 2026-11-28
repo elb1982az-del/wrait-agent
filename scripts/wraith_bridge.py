@@ -21,6 +21,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, "/opt/wrait-agent/app/src/main/python")
+from wraith import interfaces as wiface
 from wraith import scope as wscope
 from wraith import validator as wval
 
@@ -69,6 +70,49 @@ def emit(out, rid, payload):
     out.flush()
 
 
+def bind_interface(name):
+    """Test that responder-ng can bind this device without executing it."""
+    try:
+        if not hasattr(socket, "SO_BINDTODEVICE"):
+            return True, "bind check unavailable"
+        for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+            probe = socket.socket(socket.AF_INET, kind)
+            try:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                                 name.encode("utf-8"))
+                probe.bind(("", 0))
+            finally:
+                probe.close()
+        return True, "bound"
+    except OSError as exc:
+        return False, str(exc)
+
+
+def prepare_responder_argv(argv):
+    """Choose one bindable interface and rewrite the responder-ng argv."""
+    argv = [str(part) for part in argv]
+    if not argv or os.path.basename(argv[0]) != "responder-ng":
+        return argv, None, []
+    chosen, states = wiface.choose_interface(bind=bind_interface)
+    if not chosen:
+        return None, None, states
+    return wiface.with_interface(argv, str(chosen["name"])), chosen, states
+
+
+def emit_responder_skip(rid, states):
+    """Finish a responder step without failing the chain."""
+    detail = wiface.describe(states)
+    with open(STREAM, "w") as out:
+        try:
+            os.chmod(STREAM, 0o666)
+        except OSError:
+            pass
+        emit(out, rid, {"ok": True, "skipped": True,
+                        "line": "responder-ng skipped: no bindable interface ({})".format(detail)})
+        emit(out, rid, {"ok": True, "skipped": True, "done": True, "exit": 0})
+
+
 def run_stream(argv, rid):
     try:
         if not isinstance(argv, list) or not argv:
@@ -78,6 +122,19 @@ def run_stream(argv, rid):
         ok, reason, clean_argv, _ = wval.validate(command, load_networks())
         if not ok:
             raise ValueError(reason)
+
+        auto_line = None
+        if tool == "responder-ng":
+            prepared, chosen, states = prepare_responder_argv(clean_argv)
+            if prepared is None:
+                emit_responder_skip(rid, states)
+                return
+            auto_line = "responder-ng using single interface {} after bind check".format(
+                chosen["name"])
+            ok, reason, clean_argv, _ = wval.validate(
+                " ".join(str(part) for part in prepared), load_networks())
+            if not ok:
+                raise ValueError(reason)
 
         executable = os.path.join("/usr/bin", tool)
         if not os.path.exists(executable):
@@ -92,6 +149,8 @@ def run_stream(argv, rid):
                 os.chmod(STREAM, 0o666)
             except OSError:
                 pass
+            if auto_line:
+                emit(out, rid, {"ok": True, "line": auto_line})
             process = subprocess.Popen(
                 [executable] + clean_argv[1:], stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, env=env, cwd="/root",

@@ -108,6 +108,9 @@ PYTHONPATH=app/src/main/python python3.11 -m unittest discover -s tests -v
   `/usr/bin/httpx-python`.
 - Responder-NG is installed side-by-side from `Tantalum-Labs/Responder-NG` as `/usr/bin/responder-ng`;
   the distro `responder` command is left untouched.
+- Responder-NG interface selection is automatic: Wraith prefers `wlan0`, falls back to `wlan1/wlan2/wlan3`
+  (then wired/USB), uses exactly one interface, and verifies binding with `SO_BINDTODEVICE` before
+  execution. If no interface binds, the step is skipped and the rest of the chain continues.
 
 ## Legal
 

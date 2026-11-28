@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import sys
@@ -11,7 +12,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
-from wraith import audit, core, cve, history, playbooks, scope, tools, validator
+from wraith import audit, core, cve, history, interfaces, playbooks, scope, tools, validator
 from wraith.core import extract_commands
 from wraith.opencode_client import OpenCodeClient, OpenCodeError
 
@@ -172,6 +173,8 @@ class ValidatorTests(unittest.TestCase):
             ("responder-ng -I wlan0 -i 192.168.1.10 --disable-ess", "unsafe flag"),
             ("responder-ng -I wlan0 -i http://192.168.1.10", "literal IPv4"),
             ("responder-ng -I bogus0 -i 192.168.1.10 -A", "interface not allowed"),
+            ("responder-ng -I wlan0 -I wlan1 -i 192.168.1.10 -A", "single-interface"),
+            ("responder-ng -I wlan0 -i 192.168.1.10 -e 192.168.1.11", "single target IP"),
         ):
             ok, reason, _, _ = self.check(command)
             self.assertFalse(ok, command)
@@ -286,6 +289,80 @@ class OpenCodeClientTests(unittest.TestCase):
             self.assertEqual(session_id, "ses_test")
 
 
+class InterfaceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _iface(self, name, operstate, carrier, flags):
+        base = os.path.join(self.tmp.name, name)
+        os.makedirs(base, exist_ok=True)
+        for filename, value in (("operstate", operstate), ("carrier", carrier),
+                                ("flags", flags)):
+            with open(os.path.join(base, filename), "w", encoding="utf-8") as handle:
+                handle.write(value + "\n")
+
+    def test_prefers_wlan0_when_up(self):
+        self._iface("wlan0", "up", "1", "0x1003")
+        self._iface("wlan1", "up", "1", "0x1003")
+        chosen, _ = interfaces.choose_interface(root=self.tmp.name)
+        self.assertEqual(chosen["name"], "wlan0")
+
+    def test_falls_back_to_external_adapter(self):
+        self._iface("wlan0", "down", "", "0x1002")
+        self._iface("wlan1", "unknown", "1", "0x1003")
+        chosen, _ = interfaces.choose_interface(root=self.tmp.name)
+        self.assertEqual(chosen["name"], "wlan1")
+
+    def test_bind_failure_falls_through_then_skips(self):
+        self._iface("wlan0", "up", "1", "0x1003")
+        self._iface("wlan1", "up", "1", "0x1003")
+        calls = []
+
+        def bind(name):
+            calls.append(name)
+            return (False, "bind failed") if name == "wlan0" else (True, "bound")
+
+        chosen, _ = interfaces.choose_interface(root=self.tmp.name, bind=bind)
+        self.assertEqual(chosen["name"], "wlan1")
+        self.assertEqual(calls, ["wlan0", "wlan1"])
+        chosen, states = interfaces.choose_interface(
+            root=self.tmp.name, bind=lambda name: (False, "bind failed"))
+        self.assertIsNone(chosen)
+        self.assertIn("bind failed", interfaces.describe(states))
+
+    def test_with_interface_keeps_single_interface_mode(self):
+        argv = interfaces.with_interface(
+            ["responder-ng", "-I", "wlan0", "-i", "192.168.1.10", "-A"], "wlan1")
+        self.assertEqual(argv[2], "wlan1")
+        self.assertEqual(argv.count("-I"), 1)
+
+
+class BridgeResponderTests(unittest.TestCase):
+    def setUp(self):
+        path = os.path.join(ROOT, "scripts", "wraith_bridge.py")
+        spec = importlib.util.spec_from_file_location("wraith_bridge_test", path)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def test_bridge_rewrites_to_bindable_interface(self):
+        chosen = {"name": "wlan1"}
+        argv = ["responder-ng", "-I", "wlan0", "-i", "192.168.1.10", "-A", "-v"]
+        with mock.patch.object(self.module.wiface, "choose_interface",
+                               return_value=(chosen, [])):
+            prepared, selected, _ = self.module.prepare_responder_argv(argv)
+        self.assertEqual(prepared[2], "wlan1")
+        self.assertEqual(selected["name"], "wlan1")
+
+    def test_bridge_skips_when_no_interface_binds(self):
+        argv = ["responder-ng", "-I", "wlan0", "-i", "192.168.1.10", "-A", "-v"]
+        with mock.patch.object(self.module.wiface, "choose_interface",
+                               return_value=(None, [])):
+            prepared, selected, _ = self.module.prepare_responder_argv(argv)
+        self.assertIsNone(prepared)
+        self.assertIsNone(selected)
+
+
 class ToolNoteTests(unittest.TestCase):
     def setUp(self):
         self.agent = core.Agent(
@@ -348,13 +425,51 @@ class ExecutionLoopTests(unittest.TestCase):
         client.create_session.side_effect = AssertionError("model must not be called")
         agent = core.Agent("http://scanme.nmap.org", self.networks, self.tmp.name,
                            dry_run=True, log=lines.append, client=client)
-        agent.run()
+        with mock.patch.object(core.interfaces, "choose_interface",
+                               return_value=({"name": "wlan1"}, [])):
+            agent.run()
         joined = "\n".join(lines)
         self.assertIn("full chain selected", joined)
         for tool in ("nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf",
                      "ligolo-ng", "responder-ng"):
             self.assertIn(tool, joined)
         client.create_session.assert_not_called()
+
+    def test_responder_command_auto_selects_interface(self):
+        agent = core.Agent("authorized test", self.networks, self.tmp.name,
+                           dry_run=True, log=lambda line: None, client=mock.Mock())
+        command = "responder-ng -I wlan0 -i 45.33.32.156 -A -v"
+        with mock.patch.object(core.interfaces, "choose_interface",
+                               return_value=({"name": "wlan1"}, [])):
+            result = agent._responder_command(command)
+        self.assertIsNotNone(result)
+        prepared, interface = result
+        self.assertEqual(interface, "wlan1")
+        self.assertIn("-I wlan1", prepared)
+        self.assertNotIn("wlan0", prepared)
+
+    def test_responder_command_skips_without_interface(self):
+        agent = core.Agent("authorized test", self.networks, self.tmp.name,
+                           dry_run=True, log=lambda line: None, client=mock.Mock())
+        with mock.patch.object(core.interfaces, "choose_interface",
+                               return_value=(None, [])):
+            prepared = agent._responder_command(
+                "responder-ng -I wlan0 -i 45.33.32.156 -A -v")
+        self.assertIsNone(prepared)
+
+    def test_responder_bind_skip_continues_chain(self):
+        lines = []
+        agent = core.Agent("authorized test", self.networks, self.tmp.name,
+                           dry_run=False, log=lines.append, client=mock.Mock())
+        command = "responder-ng -I wlan1 -i 45.33.32.156 -A -v"
+        skip = "skipped: responder-ng skipped: no bindable interface (wlan0 down)"
+        with mock.patch.object(agent, "_responder_command",
+                               return_value=(command, "wlan1")), \
+             mock.patch.object(agent, "_run", return_value=skip):
+            output = agent._execute_step(command, "45.33.32.156", 8)
+        self.assertEqual(output, skip)
+        self.assertIn("step 8 skipped:", "\n".join(lines))
+        self.assertIn(command, agent.executed)
 
     def test_model_timeout_falls_back_to_full_chain(self):
         lines = []
