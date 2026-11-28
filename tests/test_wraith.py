@@ -337,7 +337,7 @@ class ExecutionLoopTests(unittest.TestCase):
 
     def test_full_chain_validates(self):
         commands = core.Agent._full_chain("45.33.32.156")
-        self.assertEqual(len(commands), 6)
+        self.assertEqual(len(commands), 8)
         for command in commands:
             ok, reason, _, _ = validator.validate(command, self.networks)
             self.assertTrue(ok, "{}: {}".format(command, reason))
@@ -351,7 +351,8 @@ class ExecutionLoopTests(unittest.TestCase):
         agent.run()
         joined = "\n".join(lines)
         self.assertIn("full chain selected", joined)
-        for tool in ("nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf"):
+        for tool in ("nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf",
+                     "ligolo-ng", "responder-ng"):
             self.assertIn(tool, joined)
         client.create_session.assert_not_called()
 
@@ -366,7 +367,8 @@ class ExecutionLoopTests(unittest.TestCase):
             agent.run()
         commands = [call.args[0] for call in execute.call_args_list]
         self.assertEqual([command.split()[0] for command in commands],
-                         ["nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf"])
+                         ["nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf",
+                          "ligolo-ng", "responder-ng"])
 
     def test_stop_event_prevents_fallback(self):
         lines = []

@@ -32,6 +32,8 @@ FULL_CHAIN = (
     "subfinder -d {target}",
     "ffuf -u http://{target}/FUZZ -w /usr/share/wordlists/rockyou.txt "
     "-maxtime 45 -t 20 -mc 200,204,301,302,307,401,403,500",
+    "ligolo-ng agent -connect {target}:11601",
+    "responder-ng -I wlan0 -i {target} -A -v",
 )
 FULL_CHAIN_KEYWORDS = (
     "full chain", "all tools", "every tool", "complete chain", "run everything",
