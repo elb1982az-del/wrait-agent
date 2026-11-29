@@ -281,7 +281,13 @@ class Agent:
             step += 1
             if output is None:
                 return
-            branches = self._followups_for(output, target, depth, command)
+            try:
+                branches = self._followups_for(output, target, depth, command)
+            except Exception as exc:
+                self.emit("warn",
+                          "follow-up analysis failed: {}; continuing chain".format(exc),
+                          command=command, allowed=False, target=target)
+                continue
             if not branches:
                 continue
             tool = (command.split() or ["?"])[0]
@@ -369,7 +375,10 @@ class Agent:
                 continue
             if not scope.is_allowed(candidate, self.networks):
                 continue
-            ok, _, _, _ = validator.validate("nmap -sV -T4 " + candidate, self.networks)
+            try:
+                ok, _, _, _ = validator.validate("nmap -sV -T4 " + candidate, self.networks)
+            except Exception:
+                continue
             if ok:
                 return candidate
         self.emit("decision",
@@ -380,7 +389,12 @@ class Agent:
     def _add_branch(self, branches: List[str], command: str, target: str) -> None:
         if not command or command in branches or command in self.followups_seen:
             return
-        ok, reason, _, _ = validator.validate(command, self.networks)
+        try:
+            ok, reason, _, _ = validator.validate(command, self.networks)
+        except Exception as exc:
+            self.emit("decision", "follow-up skipped: {} :: {}".format(exc, command),
+                      command=command, allowed=False, target=target)
+            return
         if ok:
             branches.append(command)
             return
@@ -498,9 +512,16 @@ class Agent:
                         index, len(commands), interface, local_ip),
                     command=command, allowed=True, target=target,
                 )
-            ok, reason, argv, _ = validator.validate(
-                command, self.networks,
-                responder_local_ip=local_ip or None, remote_target=target)
+            try:
+                ok, reason, argv, _ = validator.validate(
+                    command, self.networks,
+                    responder_local_ip=local_ip or None, remote_target=target)
+            except Exception as exc:
+                self.emit("blocked",
+                          "{}/{} skipped: target resolution failed: {} :: {}".format(
+                              index, len(commands), exc, command),
+                          command=command, allowed=False, target=target)
+                continue
             if ok and argv != shlex.split(command):
                 self.emit(
                     "info",
@@ -589,9 +610,17 @@ class Agent:
                     step, interface, local_ip),
                 command=command, allowed=True, target=target,
             )
-        ok, reason, argv, _ = validator.validate(
-            command, self.networks,
-            responder_local_ip=local_ip or None, remote_target=target)
+        try:
+            ok, reason, argv, _ = validator.validate(
+                command, self.networks,
+                responder_local_ip=local_ip or None, remote_target=target)
+        except Exception as exc:
+            self.executed.append(original)
+            self.emit("warn",
+                      "step {}: skipped: validation error: {} :: {}".format(
+                          step, exc, original),
+                      command=original, allowed=False, target=target)
+            return ""
         if not ok:
             self.emit("blocked", "step {} rejected: {} :: {}".format(step, reason, command),
                       command=command, allowed=False, target=target)

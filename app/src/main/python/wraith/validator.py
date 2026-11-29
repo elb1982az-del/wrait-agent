@@ -158,7 +158,10 @@ def _resolve_targets(argv: List[str], networks, resolver=None) -> tuple:
         if not looks_like_domain(host):
             rewritten.append(token)
             continue
-        addresses = resolve_host(host, resolver=resolver)
+        try:
+            addresses = resolve_host(host, resolver=resolver)
+        except Exception as exc:
+            raise ValueError("cannot resolve target {}: {}".format(host, exc)) from exc
         if not all(is_allowed(address, networks, resolver=resolver)
                    for address in addresses):
             raise ValueError("target outside scope: {}".format(host))
@@ -205,7 +208,7 @@ def validate(command: str, networks: Iterable[ipaddress._BaseNetwork],
     if not local_responder:
         try:
             argv, targets = _resolve_targets(argv, networks, resolver)
-        except ValueError as exc:
+        except Exception as exc:
             return False, str(exc), argv, []
 
     if tool == "responder-ng":
@@ -224,7 +227,7 @@ def validate(command: str, networks: Iterable[ipaddress._BaseNetwork],
             return False, "responder-ng requires an in-scope remote target", argv, []
         try:
             _, checked = _resolve_targets([str(remote_target)], networks, resolver)
-        except ValueError as exc:
+        except Exception as exc:
             return False, str(exc), argv, []
         if not checked:
             return False, "no in-scope remote target", argv, []

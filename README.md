@@ -73,13 +73,14 @@ Execution loop:
   pivot subnets are skipped and logged.
 
 Branches are limited (12 follow-ups / 24 total steps), deduplicated, audited as decisions, and
-stop immediately when the Stop control is pressed.
+stop immediately when the Stop control is pressed. A domain that cannot be resolved is treated as
+a rejected branch: it is logged and skipped, and the remaining chain continues.
 
 ## Hard safety controls
 
 | Control | Where | Behaviour |
 | --- | --- | --- |
-| Scope validation | `wraith/scope.py`, `validator.py` | IPs/CIDRs and domains accepted; domains resolve to IPv4, must land inside configured scope, and are rewritten to that IP before execution. |
+| Scope validation | `wraith/scope.py`, `validator.py` | IPs/CIDRs and domains accepted; domains resolve to IPv4, must land inside configured scope, and are rewritten to that IP before execution. DNS failures reject only that target/branch. |
 | Command allowlist | `wraith/validator.py` | Only `nmap`, `nikto`, `hydra`, `chisel`, `sqlmap`, `responder-ng`, `subfinder`, `httpx`, `nuclei`, `ffuf`, `katana`, `ligolo-ng`. |
 | Responder-NG guardrails | `wraith/validator.py`, `wraith_bridge.py` | `-i`/`-e` is rewritten to the verified local IPv4 of one allowed interface (`wlan0`–`wlan3`, `eth0`, `eth1`, `usb0`, `usb1`); the remote target is never bound. Blocks `-I ALL`, DHCP/DHCPv6/RDNSS/DNSSL, IPv6, proxy and auth-downgrade flags. |
 | Destructive filter | `wraith/validator.py` | Blocks `rm -rf`, `mkfs`, `dd`, `sudo`, `su`, pipes, redirects, command substitution, shells. |

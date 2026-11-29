@@ -117,7 +117,10 @@ def resolve_host(name: str,
             return socket.getaddrinfo(lookup, None, socket.AF_INET,
                                       socket.SOCK_STREAM)
 
-    addresses = _collect_addresses(resolver(host))
+    try:
+        addresses = _collect_addresses(resolver(host))
+    except Exception as exc:
+        raise ValueError("cannot resolve domain {}: {}".format(host, exc)) from exc
     if not addresses:
         raise ValueError("no IPv4 address for domain {}".format(host))
     _DNS_CACHE[host] = list(addresses)

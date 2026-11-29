@@ -78,6 +78,15 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(scope.target_from_scope(networks), "45.33.32.156")
 
+    def test_resolver_failure_is_a_value_error(self):
+        def fail(name):
+            raise OSError(7, "No address associated with hostname")
+
+        with self.assertRaises(ValueError) as raised:
+            scope.resolve_host("projectdiscovery.io", resolver=fail)
+        self.assertIn("cannot resolve domain", str(raised.exception))
+        self.assertIn("No address associated with hostname", str(raised.exception))
+
     def test_is_allowed_resolves_domain_target(self):
         networks, _ = scope.parse_scope("45.33.32.156")
         with mock.patch.object(scope, "resolve_host", return_value=["45.33.32.156"]):
@@ -127,6 +136,19 @@ class ValidatorTests(unittest.TestCase):
             ok, reason, _, _ = validator.validate("nmap -sV scanme.nmap.org", networks)
         self.assertFalse(ok)
         self.assertIn("outside scope", reason)
+
+    def test_unresolvable_domain_is_rejected_not_raised(self):
+        networks, _ = scope.parse_scope("45.33.32.156")
+
+        def fail(name, resolver=None):
+            raise OSError(7, "No address associated with hostname")
+
+        with mock.patch.object(validator, "resolve_host", side_effect=fail):
+            ok, reason, _, _ = validator.validate(
+                "httpx -u https://projectdiscovery.io/path", networks)
+        self.assertFalse(ok)
+        self.assertIn("cannot resolve target projectdiscovery.io", reason)
+        self.assertIn("No address associated with hostname", reason)
 
     def test_plain_ip_scope(self):
         networks, errors = scope.parse_scope("45.33.32.156")
@@ -752,6 +774,66 @@ class ExecutionLoopTests(unittest.TestCase):
         self.assertEqual(commands[0], root)
         self.assertTrue(any("httpx -u http://45.33.32.156:80" in item
                             for item in commands[1:]))
+
+    def test_dns_failure_skips_branch_but_keeps_other_branches(self):
+        scope.clear_dns_cache()
+        lines = []
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lines.append, client=mock.Mock())
+
+        def fail(name, resolver=None):
+            if "projectdiscovery.io" in name:
+                raise OSError(7, "No address associated with hostname")
+            return ["45.33.32.156"]
+
+        output = "80/tcp open http\nhttps://projectdiscovery.io/path\n"
+        command = "nmap -sV -T4 45.33.32.156"
+        with mock.patch.object(validator, "resolve_host", side_effect=fail):
+            branches = agent._followups_for(output, "45.33.32.156", 0, command)
+        joined = "\n".join(lines)
+        self.assertFalse(any("projectdiscovery.io" in item for item in branches))
+        self.assertTrue(any("httpx -u http://45.33.32.156:80" in item
+                            for item in branches))
+        self.assertIn("cannot resolve target projectdiscovery.io", joined)
+        self.assertIn("No address associated with hostname", joined)
+
+    def test_chain_continues_when_branch_analysis_fails(self):
+        lines = []
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lines.append, client=mock.Mock())
+        commands = ["nmap -sV -T4 45.33.32.156", "nikto -h 45.33.32.156"]
+        with mock.patch.object(agent, "_execute_step",
+                               side_effect=lambda c, t, s: "80/tcp open http") as step, \
+             mock.patch.object(agent, "_followups_for",
+                               side_effect=[RuntimeError("bad dns"), []]):
+            agent._run_chain(commands, "45.33.32.156")
+        self.assertEqual([call.args[0] for call in step.call_args_list], commands)
+        joined = "\n".join(lines)
+        self.assertIn("follow-up analysis failed: bad dns", joined)
+        self.assertIn("continuing chain", joined)
+
+    def test_validation_error_skips_step_instead_of_crashing(self):
+        lines = []
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lines.append, client=mock.Mock())
+        command = "nmap -sV projectdiscovery.io"
+        with mock.patch.object(validator, "validate",
+                               side_effect=OSError(7, "No address associated with hostname")), \
+             mock.patch.object(agent, "_run", return_value="unused") as run:
+            output = agent._execute_step(command, "45.33.32.156", 1)
+        self.assertEqual(output, "")
+        run.assert_not_called()
+        self.assertIn(command, agent.executed)
+        self.assertIn("validation error", "\n".join(lines))
+
+    def test_preview_skips_unresolvable_domain(self):
+        lines = []
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=True, log=lines.append, client=mock.Mock())
+        with mock.patch.object(validator, "validate",
+                               side_effect=OSError(7, "No address associated with hostname")):
+            agent._preview(["nmap -sV projectdiscovery.io"], "45.33.32.156")
+        self.assertIn("target resolution failed", "\n".join(lines))
 
     def test_stop_event_prevents_fallback(self):
         lines = []
