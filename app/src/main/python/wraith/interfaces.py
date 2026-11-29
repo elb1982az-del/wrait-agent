@@ -17,6 +17,7 @@ RESPONDER_INTERFACES = (
     "wlan0", "wlan1", "wlan2", "wlan3",
     "eth0", "eth1", "usb0", "usb1",
 )
+RESPONDER_IP_FLAGS = {"-i", "--ip", "-e", "--externalip"}
 
 
 def _read(path: str) -> str:
@@ -80,6 +81,58 @@ def with_interface(argv: List[str], name: str) -> List[str]:
         result[index] = "--interface=" + name
     else:
         result[index] = name
+    return result
+
+
+def _responder_ip_positions(argv: List[str]) -> List[Tuple[int, int]]:
+    """Return ``(flag_index, value_index)`` pairs for responder-ng IP flags."""
+    positions: List[Tuple[int, int]] = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        name = token.split("=", 1)[0]
+        if name in RESPONDER_IP_FLAGS:
+            value_index = index if "=" in token else min(index + 1, len(argv) - 1)
+            positions.append((index, value_index))
+            index = value_index + 1
+            continue
+        index += 1
+    return positions
+
+
+def responder_ip_value(argv: List[str]) -> Optional[str]:
+    """Return the single local/bind IP already present in a responder argv."""
+    positions = _responder_ip_positions(argv)
+    if not positions:
+        return None
+    _, value_index = positions[0]
+    token = argv[value_index]
+    if "=" in token and token.split("=", 1)[0] in RESPONDER_IP_FLAGS:
+        return token.split("=", 1)[1]
+    return token
+
+
+def with_responder_ip(argv: List[str], address: str) -> List[str]:
+    """Normalize responder-ng to exactly one local IP bind argument.
+
+    ``-i/--ip`` is where Responder-NG takes its local bind address. ``-e`` is
+    the external/poison address and must not point at the remote scan target,
+    so both forms are collapsed to one verified local address.
+    """
+    result = list(argv)
+    if not result:
+        return result
+    positions = _responder_ip_positions(result)
+    if not positions:
+        interface_index = interface_arg_index(result)
+        insert_at = interface_index + 1 if interface_index is not None else len(result)
+        result[insert_at:insert_at] = ["-i", address]
+        return result
+
+    insert_at = positions[0][0]
+    for flag_index, value_index in reversed(positions):
+        del result[flag_index:value_index + 1]
+    result[insert_at:insert_at] = ["-i", address]
     return result
 
 

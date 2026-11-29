@@ -12,7 +12,8 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
-from wraith import audit, core, cve, dns, history, interfaces, playbooks, scope, tools, validator
+from wraith import (audit, bridge_ipc, core, cve, dns, history, interfaces,
+                    playbooks, scope, tools, validator)
 from wraith.core import extract_commands
 from wraith.opencode_client import OpenCodeClient, OpenCodeError
 
@@ -242,6 +243,38 @@ class ValidatorTests(unittest.TestCase):
             self.assertFalse(ok, command)
             self.assertIn(fragment, reason)
 
+    def test_responder_local_bind_uses_remote_scope_gate(self):
+        command = "responder-ng -I wlan0 -i 192.168.0.11 -A -v"
+        ok, reason, argv, targets = validator.validate(
+            command, self.networks, responder_local_ip="192.168.0.11",
+            remote_target="192.168.1.10")
+        self.assertTrue(ok, reason)
+        self.assertEqual(argv[4], "192.168.0.11")
+        self.assertEqual(targets, ["192.168.1.10"])
+
+    def test_responder_local_bind_rejects_wrong_address(self):
+        command = "responder-ng -I wlan0 -i 8.8.8.8 -A -v"
+        ok, reason, _, _ = validator.validate(
+            command, self.networks, responder_local_ip="192.168.0.11",
+            remote_target="192.168.1.10")
+        self.assertFalse(ok)
+        self.assertIn("selected interface address", reason)
+
+    def test_responder_local_bind_rejects_out_of_scope_remote(self):
+        command = "responder-ng -I wlan0 -i 192.168.0.11 -A -v"
+        ok, reason, _, _ = validator.validate(
+            command, self.networks, responder_local_ip="192.168.0.11",
+            remote_target="8.8.8.8")
+        self.assertFalse(ok)
+        self.assertIn("outside scope", reason)
+
+    def test_responder_local_bind_requires_remote_target(self):
+        command = "responder-ng -I wlan0 -i 192.168.0.11 -A -v"
+        ok, reason, _, _ = validator.validate(
+            command, self.networks, responder_local_ip="192.168.0.11")
+        self.assertFalse(ok)
+        self.assertIn("remote target", reason)
+
     def test_shell_operators(self):
         ok, reason, _, _ = self.check("nmap 192.168.1.1; id")
         self.assertFalse(ok)
@@ -407,22 +440,47 @@ class BridgeResponderTests(unittest.TestCase):
         self.module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.module)
 
-    def test_bridge_rewrites_to_bindable_interface(self):
+    def test_bridge_rewrites_to_bindable_interface_and_local_ip(self):
         chosen = {"name": "wlan1"}
-        argv = ["responder-ng", "-I", "wlan0", "-i", "192.168.1.10", "-A", "-v"]
+        info = {"name": "wlan1", "address": "192.168.5.20",
+                "network": "192.168.5.0/24", "bindable": True}
+        argv = ["responder-ng", "-I", "wlan0", "-i", "45.33.32.156", "-A", "-v"]
         with mock.patch.object(self.module.wiface, "choose_interface",
-                               return_value=(chosen, [])):
-            prepared, selected, _ = self.module.prepare_responder_argv(argv)
+                               return_value=(chosen, [])), \
+             mock.patch.object(self.module, "interface_info", return_value=info):
+            prepared, selected, _, meta = self.module.prepare_responder_argv(argv)
         self.assertEqual(prepared[2], "wlan1")
         self.assertEqual(selected["name"], "wlan1")
+        self.assertEqual(prepared[4], "192.168.5.20")
+        self.assertEqual(meta["original_ip"], "45.33.32.156")
+        self.assertEqual(len(self.module.wiface._responder_ip_positions(prepared)), 1)
 
     def test_bridge_skips_when_no_interface_binds(self):
-        argv = ["responder-ng", "-I", "wlan0", "-i", "192.168.1.10", "-A", "-v"]
+        argv = ["responder-ng", "-I", "wlan0", "-i", "45.33.32.156", "-A", "-v"]
         with mock.patch.object(self.module.wiface, "choose_interface",
                                return_value=(None, [])):
-            prepared, selected, _ = self.module.prepare_responder_argv(argv)
+            prepared, selected, _, meta = self.module.prepare_responder_argv(argv)
         self.assertIsNone(prepared)
         self.assertIsNone(selected)
+        self.assertIsNone(meta)
+
+    def test_interface_info_parses_local_ip(self):
+        output = "19: wlan0 inet 192.168.0.11/24 brd 192.168.0.255 scope global wlan0\n"
+        with mock.patch.object(self.module, "bind_interface",
+                               return_value=(True, "bound")), \
+             mock.patch.object(self.module, "_ip_output", return_value=output):
+            info = self.module.interface_info("wlan0")
+        self.assertEqual(info["address"], "192.168.0.11")
+        self.assertEqual(info["network"], "192.168.0.0/24")
+        self.assertTrue(info["bindable"])
+
+    def test_pivot_discovery_reads_tunnel_routes(self):
+        routes = "10.10.20.0/24 dev tun0 scope link\n"
+        addr = "tun0 inet 198.18.0.1/32 scope global tun0\n"
+        with mock.patch.object(self.module, "_ip_output",
+                               side_effect=[routes, addr] + [""] * 20):
+            networks = self.module.discover_pivot_networks("tun0")
+        self.assertIn("10.10.20.0/24", [item["network"] for item in networks])
 
     def test_bridge_answers_dns_request(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -450,6 +508,50 @@ class DnsRelayTests(unittest.TestCase):
                  mock.patch.object(dns.time, "time", return_value=1.5):
                 addresses = dns.resolve("scanme.nmap.org", base_dir=tmp)
         self.assertEqual(addresses, ["45.33.32.156"])
+
+
+class BridgeRelayTests(unittest.TestCase):
+    def test_app_reads_interface_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            response = os.path.join(tmp, "interface_response.json")
+            with open(response, "w", encoding="utf-8") as handle:
+                json.dump({"id": "123-1.5", "ok": True,
+                           "address": "192.168.0.11",
+                           "network": "192.168.0.0/24"}, handle)
+            with mock.patch.object(bridge_ipc.os, "getpid", return_value=123), \
+                 mock.patch.object(bridge_ipc.time, "time", return_value=1.5):
+                info = bridge_ipc.interface_ip("wlan0", base_dir=tmp)
+        self.assertEqual(info["address"], "192.168.0.11")
+
+    def test_app_reads_pivot_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            response = os.path.join(tmp, "pivot_response.json")
+            with open(response, "w", encoding="utf-8") as handle:
+                json.dump({"id": "123-1.5", "ok": True,
+                           "networks": [{"interface": "tun0",
+                                         "network": "10.10.20.0/24"}]}, handle)
+            with mock.patch.object(bridge_ipc.os, "getpid", return_value=123), \
+                 mock.patch.object(bridge_ipc.time, "time", return_value=1.5):
+                networks = bridge_ipc.pivot_networks(base_dir=tmp)
+        self.assertEqual(networks[0]["network"], "10.10.20.0/24")
+
+    def test_bridge_answers_interface_request(self):
+        path = os.path.join(ROOT, "scripts", "wraith_bridge.py")
+        spec = importlib.util.spec_from_file_location("wraith_bridge_relay_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            request = os.path.join(tmp, "interface_request.json")
+            response = os.path.join(tmp, "interface_response.json")
+            with mock.patch.object(module, "INTERFACE_REQUEST", request), \
+                 mock.patch.object(module, "INTERFACE_RESPONSE", response), \
+                 mock.patch.object(module, "interface_info",
+                                   return_value={"address": "192.168.0.11"}):
+                module.run_interface({"id": "r1", "interface": "wlan0"}, "r1")
+            with open(response, "r", encoding="utf-8") as handle:
+                result = json.load(handle)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["address"], "192.168.0.11")
 
 
 class ToolNoteTests(unittest.TestCase):
@@ -514,11 +616,15 @@ class ExecutionLoopTests(unittest.TestCase):
         client.create_session.side_effect = AssertionError("model must not be called")
         agent = core.Agent("http://scanme.nmap.org", self.networks, self.tmp.name,
                            dry_run=True, log=lines.append, client=client)
+        info = {"address": "192.168.0.11", "network": "192.168.0.0/24"}
         with mock.patch.object(core.interfaces, "choose_interface",
-                               return_value=({"name": "wlan1"}, [])):
+                               return_value=({"name": "wlan1"}, [])), \
+             mock.patch.object(core.bridge_ipc, "interface_ip", return_value=info):
             agent.run()
         joined = "\n".join(lines)
         self.assertIn("full chain selected", joined)
+        self.assertIn("dynamic follow-ups", joined)
+        self.assertIn("responder-ng local bind: wlan1 192.168.0.11", joined)
         for tool in ("nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf",
                      "ligolo-ng", "responder-ng"):
             self.assertIn(tool, joined)
@@ -528,13 +634,18 @@ class ExecutionLoopTests(unittest.TestCase):
         agent = core.Agent("authorized test", self.networks, self.tmp.name,
                            dry_run=True, log=lambda line: None, client=mock.Mock())
         command = "responder-ng -I wlan0 -i 45.33.32.156 -A -v"
+        info = {"address": "192.168.0.11", "network": "192.168.0.0/24"}
         with mock.patch.object(core.interfaces, "choose_interface",
-                               return_value=({"name": "wlan1"}, [])):
+                               return_value=({"name": "wlan1"}, [])), \
+             mock.patch.object(core.bridge_ipc, "interface_ip", return_value=info):
             result = agent._responder_command(command)
         self.assertIsNotNone(result)
-        prepared, interface = result
+        prepared, interface, local = result
         self.assertEqual(interface, "wlan1")
+        self.assertEqual(local["address"], "192.168.0.11")
         self.assertIn("-I wlan1", prepared)
+        self.assertIn("-i 192.168.0.11", prepared)
+        self.assertNotIn("45.33.32.156", prepared)
         self.assertNotIn("wlan0", prepared)
 
     def test_responder_command_skips_without_interface(self):
@@ -550,10 +661,11 @@ class ExecutionLoopTests(unittest.TestCase):
         lines = []
         agent = core.Agent("authorized test", self.networks, self.tmp.name,
                            dry_run=False, log=lines.append, client=mock.Mock())
-        command = "responder-ng -I wlan1 -i 45.33.32.156 -A -v"
+        command = "responder-ng -I wlan1 -i 192.168.0.11 -A -v"
         skip = "skipped: responder-ng skipped: no bindable interface (wlan0 down)"
         with mock.patch.object(agent, "_responder_command",
-                               return_value=(command, "wlan1")), \
+                               return_value=(command, "wlan1",
+                                             {"address": "192.168.0.11"})), \
              mock.patch.object(agent, "_run", return_value=skip):
             output = agent._execute_step(command, "45.33.32.156", 8)
         self.assertEqual(output, skip)
@@ -573,6 +685,73 @@ class ExecutionLoopTests(unittest.TestCase):
         self.assertEqual([command.split()[0] for command in commands],
                          ["nmap", "nikto", "nuclei", "katana", "subfinder", "ffuf",
                           "ligolo-ng", "responder-ng"])
+
+    def test_followups_from_web_and_vulnerability_output(self):
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lambda line: None, client=mock.Mock())
+        output = "80/tcp open http Apache/2.4.49\nCVE-2021-41773 path traversal\n"
+        branches = agent._followups_for(
+            output, "45.33.32.156", 0, "nmap -sV -T4 45.33.32.156")
+        self.assertTrue(any(item.startswith("httpx -u http://45.33.32.156:80")
+                            for item in branches))
+        self.assertTrue(any("nuclei -u http://45.33.32.156:80" in item
+                            for item in branches))
+        self.assertTrue(any("katana -u http://45.33.32.156:80" in item
+                            for item in branches))
+        self.assertTrue(any("nuclei -u http://45.33.32.156 -severity" in item
+                            for item in branches))
+
+    def test_sql_injection_finding_branches_to_sqlmap(self):
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lambda line: None, client=mock.Mock())
+        branches = agent._followups_for(
+            "SQL injection detected at /login", "45.33.32.156", 0,
+            "nuclei -u http://45.33.32.156")
+        self.assertTrue(any("sqlmap -u http://45.33.32.156:80/" in item
+                            for item in branches))
+
+    def test_ligolo_failure_does_not_open_pivot_branch(self):
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lambda line: None, client=mock.Mock())
+        branches = agent._followups_for(
+            "Connection error: dial tcp 45.33.32.156:11601: connect: connection refused",
+            "45.33.32.156", 0, "ligolo-ng agent -connect 45.33.32.156:11601")
+        self.assertEqual(branches, [])
+
+    def test_ligolo_success_branches_to_scoped_internal_scan(self):
+        networks, _ = scope.parse_scope("45.33.32.156, 10.10.20.0/24")
+        agent = core.Agent("authorized full chain", networks, self.tmp.name,
+                           dry_run=False, log=lambda line: None, client=mock.Mock())
+        pivot = {"interface": "tun0", "network": "10.10.20.0/24",
+                 "address": "198.18.0.1"}
+        with mock.patch.object(core.bridge_ipc, "pivot_networks", return_value=[pivot]):
+            branches = agent._followups_for(
+                "Connection established: agent connected, interface tun0",
+                "45.33.32.156", 0,
+                "ligolo-ng agent -connect 45.33.32.156:11601")
+        self.assertIn("nmap -sV -T4 10.10.20.1", branches)
+
+    def test_pivot_subnet_outside_scope_is_skipped(self):
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lambda line: None, client=mock.Mock())
+        result = agent._pivot_target(
+            {"interface": "tun0", "network": "10.10.20.0/24"}, "45.33.32.156")
+        self.assertIsNone(result)
+
+    def test_chain_executes_immediate_followups(self):
+        agent = core.Agent("authorized full chain", self.networks, self.tmp.name,
+                           dry_run=False, log=lambda line: None, client=mock.Mock())
+        root = "nmap -sV -T4 45.33.32.156"
+
+        def execute(command, target, step):
+            return "80/tcp open http" if command == root else ""
+
+        with mock.patch.object(agent, "_execute_step", side_effect=execute) as step:
+            agent._run_chain([root], "45.33.32.156")
+        commands = [call.args[0] for call in step.call_args_list]
+        self.assertEqual(commands[0], root)
+        self.assertTrue(any("httpx -u http://45.33.32.156:80" in item
+                            for item in commands[1:]))
 
     def test_stop_event_prevents_fallback(self):
         lines = []

@@ -44,16 +44,36 @@ Execution loop:
 
 1. Read scope from YAML (`allowed:` list of IPs / CIDRs / domains). Domains are resolved to IPv4 on
    load and on each validation, then rewritten to the checked IP before execution.
-2. Use the local full chain (`core.py`) for web/full-chain objectives — `nmap`, `nikto`, `nuclei`,
-   `katana`, `subfinder`, `ffuf`, `ligolo-ng`, `responder-ng` all run through the bridge with zero
-   LLM tokens. Other objectives ask the free OpenCode model for the next command; if it errors or
-   stalls, the app finishes the
-   remaining chain locally instead of stopping.
+2. Use the local full-chain decision tree (`core.py`) for web/full-chain objectives — `nmap`,
+   `nikto`, `nuclei`, `katana`, `subfinder`, `ffuf`, `ligolo-ng`, `responder-ng` are the root nodes.
+   Open ports, vulnerabilities and tunnel routes spawn bounded, deduplicated follow-ups from real
+   tool output. Other objectives ask the free OpenCode model for the next command; if it errors or
+   stalls, the app finishes the remaining chain locally instead of stopping.
 3. Validate: target inside scope, tool in allowlist, no shell operators, no destructive patterns.
+   Every generated branch uses the same validator as a root command.
 4. If **dry-run** is ON (default), preview the command on screen and execute nothing.
 5. Otherwise run it through a plain `subprocess` call with `shell=False` and audit the output.
 6. Match output against the offline CVE database, feed a compressed history back to the model,
    repeat until done or the step limit is reached.
+
+### Dynamic full-chain branches
+
+`FULL_CHAIN_TREE` in `wraith/core.py` defines the root tools and branch families:
+
+- **Open web port** — `httpx`, severity-filtered `nuclei`, `katana`, and a bounded `ffuf` run on
+  that port.
+- **SSH/FTP** — service-specific `nmap -p` follow-up; credential checks only when the output shows
+  anonymous/weak/default access hints.
+- **SQL injection / CVE / vulnerability** — `sqlmap` against the in-scope web root or
+  severity-filtered `nuclei` validation.
+- **Discovered URLs / subdomains** — `httpx` probes that must still resolve inside the configured
+  scope.
+- **Ligolo connection** — the bridge reads tunnel routes with read-only `ip` argv; a target is
+  scanned only if the discovered subnet overlaps an explicitly authorized network. Out-of-scope
+  pivot subnets are skipped and logged.
+
+Branches are limited (12 follow-ups / 24 total steps), deduplicated, audited as decisions, and
+stop immediately when the Stop control is pressed.
 
 ## Hard safety controls
 
@@ -61,7 +81,7 @@ Execution loop:
 | --- | --- | --- |
 | Scope validation | `wraith/scope.py`, `validator.py` | IPs/CIDRs and domains accepted; domains resolve to IPv4, must land inside configured scope, and are rewritten to that IP before execution. |
 | Command allowlist | `wraith/validator.py` | Only `nmap`, `nikto`, `hydra`, `chisel`, `sqlmap`, `responder-ng`, `subfinder`, `httpx`, `nuclei`, `ffuf`, `katana`, `ligolo-ng`. |
-| Responder-NG guardrails | `wraith/validator.py` | Requires an in-scope `-i`/`-e` IPv4 and an allowed interface (`wlan0`–`wlan3`, `eth0`, `eth1`, `usb0`, `usb1`); blocks `-I ALL`, DHCP/DHCPv6/RDNSS/DNSSL, IPv6, proxy and auth-downgrade flags. |
+| Responder-NG guardrails | `wraith/validator.py`, `wraith_bridge.py` | `-i`/`-e` is rewritten to the verified local IPv4 of one allowed interface (`wlan0`–`wlan3`, `eth0`, `eth1`, `usb0`, `usb1`); the remote target is never bound. Blocks `-I ALL`, DHCP/DHCPv6/RDNSS/DNSSL, IPv6, proxy and auth-downgrade flags. |
 | Destructive filter | `wraith/validator.py` | Blocks `rm -rf`, `mkfs`, `dd`, `sudo`, `su`, pipes, redirects, command substitution, shells. |
 | No shell injection | `wraith/core.py` | `subprocess.run(argv, shell=False)`. |
 | Dry-run | UI toggle, default ON | Commands are shown but never executed. |
@@ -73,8 +93,9 @@ Execution loop:
 - **History compression** (`history.py`) — older steps are summarized, recent steps kept verbatim.
 - **Local CVE matching** (`cve.py`) — known banners are handled offline, no model call.
 - **Pre-written playbooks** (`playbooks.py`) — common chains skip LLM reasoning entirely.
-- **Automatic full chain** (`core.py`) — the whole eight-tool chain runs through the Python
-  subprocess bridge without an external driver, and resumes locally on model timeout.
+- **Automatic full chain** (`core.py`) — the eight root tools run through the Python subprocess
+  bridge without an external driver, spawn output-driven follow-ups, and resume locally on model
+  timeout.
 
 ## Build
 

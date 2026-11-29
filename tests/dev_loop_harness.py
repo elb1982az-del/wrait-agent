@@ -17,7 +17,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "app", "src", "main", "python"))
 
-from wraith import audit, scope, validator  # noqa: E402
+from wraith import audit, core, scope, validator  # noqa: E402
 from wraith.core import Agent  # noqa: E402
 
 
@@ -25,7 +25,7 @@ from wraith.core import Agent  # noqa: E402
 DEV_BYPASS = True
 
 
-def _bypass_validate(command, networks):
+def _bypass_validate(command, networks, *args, **kwargs):
     """Accept anything inside this harness; real validation stays intact."""
     return True, "bypass", command.split(), []
 
@@ -46,6 +46,10 @@ class DevLoopHarnessTests(unittest.TestCase):
         lines = []
         with tempfile.TemporaryDirectory() as base:
             with mock.patch.object(validator, "validate", _bypass_validate), \
+                    mock.patch.object(core.interfaces, "choose_interface",
+                                      return_value=({"name": "wlan0"}, [])), \
+                    mock.patch.object(core.bridge_ipc, "interface_ip",
+                                      return_value={"address": "192.168.0.11"}), \
                     mock.patch.object(Agent, "_run",
                                       lambda self, argv, line_callback=None: "simulated output"), \
                     mock.patch.object(audit, "init_db", lambda: None), \

@@ -10,7 +10,7 @@ import ipaddress
 import os
 import re
 import shlex
-from typing import Iterable, List, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from .scope import is_allowed, resolve_host, _looks_like_domain as looks_like_domain
 
@@ -43,25 +43,46 @@ RESPONDER_INTERFACES = {
 }
 
 
-def _validate_responder_flags(argv: List[str]) -> Tuple[bool, str]:
-    """Constrain Responder-NG to non-disruptive, IPv4-only, scoped runs."""
+def _responder_ip_entries(argv: List[str]) -> List[Tuple[int, str]]:
+    """Return ``(value_index, value)`` for every responder-ng IP flag."""
+    entries: List[Tuple[int, str]] = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        name = token.split("=", 1)[0]
+        if name in RESPONDER_IP_FLAGS:
+            if "=" in token:
+                value = token.split("=", 1)[1]
+                value_index = index
+            elif index + 1 < len(argv):
+                value = argv[index + 1]
+                value_index = index + 1
+            else:
+                value = ""
+                value_index = index
+            entries.append((value_index, value))
+            index = value_index + 1
+            continue
+        index += 1
+    return entries
+
+
+def _validate_responder_flags(argv: List[str],
+                              local_ip: Optional[str] = None) -> Tuple[bool, str]:
+    """Constrain Responder-NG to non-disruptive, IPv4-only, scoped runs.
+
+    ``-i/--ip`` is Responder-NG's *local* bind address, never a remote target.
+    When ``local_ip`` is supplied, the bridge has verified that value belongs
+    to the selected interface and the value must match exactly.
+    """
     blocked = {flag.lower() for flag in RESPONDER_BLOCKED_FLAGS}
-    long_ip_flags = {"--ip", "--externalip"}
-    ip_count = 0
+    ip_entries = _responder_ip_entries(argv)
     interface_count = 0
     for index, token in enumerate(argv[1:], 1):
         name = token.split("=", 1)[0]
         lowered = name.lower()
         if lowered in blocked:
             return False, "responder-ng unsafe flag: {}".format(token)
-        is_ip_flag = name in RESPONDER_IP_FLAGS or lowered in long_ip_flags
-        if is_ip_flag:
-            ip_count += 1
-            value = token.split("=", 1)[1] if "=" in token else ""
-            if not value and index + 1 < len(argv):
-                value = argv[index + 1]
-            if not value or "://" in value or not IP_RE.match(value):
-                return False, "responder-ng target must be a literal IPv4 address"
         if name in ("-I", "--interface") or lowered == "--interface":
             interface_count += 1
             value = token.split("=", 1)[1] if "=" in token else ""
@@ -75,10 +96,18 @@ def _validate_responder_flags(argv: List[str]) -> Tuple[bool, str]:
         return False, "responder-ng requires an interface (-I wlan0/wlan1/wlan2)"
     if interface_count > 1:
         return False, "responder-ng requires single-interface mode"
-    if not ip_count:
-        return False, "responder-ng requires an in-scope IPv4 target via -i/-e"
-    if ip_count > 1:
+    if not ip_entries:
+        message = ("responder-ng requires a verified local interface IPv4 via -i/-e"
+                   if local_ip else
+                   "responder-ng requires an in-scope IPv4 target via -i/-e")
+        return False, message
+    if len(ip_entries) > 1:
         return False, "responder-ng requires a single target IP"
+    _, value = ip_entries[0]
+    if not value or "://" in value or not IP_RE.match(value):
+        return False, "responder-ng target must be a literal IPv4 address"
+    if local_ip and value != local_ip:
+        return False, "responder-ng bind IP must be the selected interface address"
     return True, "allowed"
 
 
@@ -139,11 +168,17 @@ def _resolve_targets(argv: List[str], networks, resolver=None) -> tuple:
 
 
 def validate(command: str, networks: Iterable[ipaddress._BaseNetwork],
-             resolver=None) -> Tuple[bool, str, List[str], List[str]]:
+             resolver=None, responder_local_ip: Optional[str] = None,
+             remote_target: Optional[str] = None
+             ) -> Tuple[bool, str, List[str], List[str]]:
     """Validate a generated command.
 
     Domain targets are resolved to IPv4 and rewritten into ``argv``, so the
     subprocess executes the same address that passed the scope gate.
+
+    Responder-NG is special: ``-i/-e`` is a *local* bind address verified by the
+    root bridge, not the remote target. In that mode the remote target is still
+    checked through ``remote_target`` before the local bind is allowed.
     Returns ``(ok, reason, argv, targets)``.
     """
     raw = command.strip()
@@ -165,13 +200,17 @@ def validate(command: str, networks: Iterable[ipaddress._BaseNetwork],
     if tool not in ALLOWED_TOOLS:
         return False, f"tool not allowlisted: {tool}", [], []
 
-    try:
-        argv, targets = _resolve_targets(argv, networks, resolver)
-    except ValueError as exc:
-        return False, str(exc), argv, []
+    local_responder = tool == "responder-ng" and responder_local_ip is not None
+    targets: List[str] = []
+    if not local_responder:
+        try:
+            argv, targets = _resolve_targets(argv, networks, resolver)
+        except ValueError as exc:
+            return False, str(exc), argv, []
 
     if tool == "responder-ng":
-        flag_ok, flag_reason = _validate_responder_flags(argv)
+        flag_ok, flag_reason = _validate_responder_flags(
+            argv, local_ip=responder_local_ip if local_responder else None)
         if not flag_ok:
             return False, flag_reason, argv, []
 
@@ -179,6 +218,20 @@ def validate(command: str, networks: Iterable[ipaddress._BaseNetwork],
         if "/" in token and not token.startswith("-") and "://" not in token:
             if not any(token.startswith(prefix) for prefix in SAFE_PATH_PREFIXES):
                 return False, f"unsafe path: {token}", [], []
+
+    if local_responder:
+        if not remote_target:
+            return False, "responder-ng requires an in-scope remote target", argv, []
+        try:
+            _, checked = _resolve_targets([str(remote_target)], networks, resolver)
+        except ValueError as exc:
+            return False, str(exc), argv, []
+        if not checked:
+            return False, "no in-scope remote target", argv, []
+        for target in checked:
+            if not is_allowed(target, networks, resolver=resolver):
+                return False, f"target outside scope: {target}", argv, checked
+        return True, "allowed (local interface bind)", argv, checked
 
     if not targets:
         return False, "no IP or resolvable domain target in scope format", argv, []

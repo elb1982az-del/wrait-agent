@@ -9,8 +9,10 @@ polls that file, so no socket connectivity from the app is required.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -49,7 +51,14 @@ MODEL_REQUEST = os.path.join(APP_FILES, "model_request.json")
 MODEL_RESPONSE = os.path.join(APP_FILES, "model_response.json")
 DNS_REQUEST = os.path.join(APP_FILES, "dns_request.json")
 DNS_RESPONSE = os.path.join(APP_FILES, "dns_response.json")
+INTERFACE_REQUEST = os.path.join(APP_FILES, "interface_request.json")
+INTERFACE_RESPONSE = os.path.join(APP_FILES, "interface_response.json")
+PIVOT_REQUEST = os.path.join(APP_FILES, "pivot_request.json")
+PIVOT_RESPONSE = os.path.join(APP_FILES, "pivot_response.json")
 STOP_REQUEST = os.path.join(APP_FILES, "bridge_stop.json")
+IFNAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+PIVOT_INTERFACES = ("tun0", "tun1", "tun2", "tap0", "tap1", "ligolo0", "ligolo1")
+INET_RE = re.compile(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})\b")
 ACTIVE: dict = {}
 ACTIVE_LOCK = threading.Lock()
 OPENCODE_URL = "http://127.0.0.1:49374"
@@ -91,15 +100,79 @@ def bind_interface(name):
         return False, str(exc)
 
 
+def _ip_output(argv):
+    """Run a fixed read-only ``ip`` argv; never use a shell."""
+    completed = subprocess.run(
+        [str(part) for part in argv], capture_output=True, text=True,
+        timeout=10, shell=False, check=False,
+    )
+    return (completed.stdout or "") + ("\n" + completed.stderr if completed.stderr else "")
+
+
+def interface_info(name: str):
+    """Return the verified local IPv4 address for an allowed interface."""
+    if not IFNAME_RE.match(name) or name not in wiface.RESPONDER_INTERFACES:
+        raise ValueError("interface not allowed: {}".format(name))
+    bindable, bind_reason = bind_interface(name)
+    output = _ip_output(["ip", "-4", "-o", "addr", "show", "dev", name])
+    match = INET_RE.search(output)
+    if not match:
+        return {"name": name, "address": "", "network": "",
+                "bindable": bindable, "bind_reason": bind_reason,
+                "error": "no IPv4 address on {}".format(name)}
+    address = match.group(1)
+    network = ipaddress.ip_network("{}/{}".format(address, match.group(2)), strict=False)
+    return {"name": name, "address": address, "network": str(network),
+            "bindable": bindable, "bind_reason": bind_reason}
+
+
+def discover_pivot_networks(hint: str = ""):
+    """List IPv4 networks visible on tunnel interfaces after a Ligolo connect."""
+    hint = str(hint or "").strip()
+    if hint and (not IFNAME_RE.match(hint) or ":" in hint):
+        raise ValueError("invalid pivot interface hint")
+    names = [hint] if hint else list(PIVOT_INTERFACES)
+    found = {}
+    for name in names:
+        output = _ip_output(["ip", "-4", "route", "show", "dev", name])
+        for raw in output.splitlines():
+            token = raw.split()
+            if not token or token[0].lower() == "default":
+                continue
+            try:
+                network = ipaddress.ip_network(token[0], strict=False)
+            except ValueError:
+                continue
+            if network.version == 4:
+                found[str(network)] = {"interface": name, "network": str(network),
+                                       "address": ""}
+        addr_output = _ip_output(["ip", "-4", "-o", "addr", "show", "dev", name])
+        for match in INET_RE.finditer(addr_output):
+            address = match.group(1)
+            network = ipaddress.ip_network(
+                "{}/{}".format(address, match.group(2)), strict=False)
+            if network.version == 4:
+                found[str(network)] = {"interface": name, "network": str(network),
+                                       "address": address}
+    return list(found.values())
+
+
 def prepare_responder_argv(argv):
-    """Choose one bindable interface and rewrite the responder-ng argv."""
+    """Choose one bindable interface and rewrite the local Responder-NG IP."""
     argv = [str(part) for part in argv]
     if not argv or os.path.basename(argv[0]) != "responder-ng":
-        return argv, None, []
+        return argv, None, [], None
     chosen, states = wiface.choose_interface(bind=bind_interface)
     if not chosen:
-        return None, None, states
-    return wiface.with_interface(argv, str(chosen["name"])), chosen, states
+        return None, None, states, None
+    name = str(chosen["name"])
+    info = interface_info(name)
+    if not info.get("address") or not info.get("bindable"):
+        return None, None, states, info
+    original_ip = wiface.responder_ip_value(argv) or ""
+    prepared = wiface.with_interface(argv, name)
+    prepared = wiface.with_responder_ip(prepared, info["address"])
+    return prepared, chosen, states, {"info": info, "original_ip": original_ip}
 
 
 def emit_responder_skip(rid, states):
@@ -127,14 +200,19 @@ def run_stream(argv, rid):
 
         auto_line = None
         if tool == "responder-ng":
-            prepared, chosen, states = prepare_responder_argv(clean_argv)
+            prepared, chosen, states, meta = prepare_responder_argv(clean_argv)
             if prepared is None:
                 emit_responder_skip(rid, states)
                 return
-            auto_line = "responder-ng using single interface {} after bind check".format(
-                chosen["name"])
+            info = meta["info"]
+            networks = load_networks()
+            remote_target = meta.get("original_ip") or wscope.target_from_scope(networks)
+            auto_line = (
+                "responder-ng local bind {} on {}; remote target {} not bound".format(
+                    info["address"], chosen["name"], remote_target or "n/a"))
             ok, reason, clean_argv, _ = wval.validate(
-                " ".join(str(part) for part in prepared), load_networks())
+                " ".join(str(part) for part in prepared), networks,
+                responder_local_ip=info["address"], remote_target=remote_target)
             if not ok:
                 raise ValueError(reason)
 
@@ -232,6 +310,31 @@ def run_dns(request, rid):
     write_relay_response(DNS_RESPONSE, result, DNS_REQUEST)
 
 
+def run_interface(request, rid):
+    """Report the verified local interface address for responder-ng binding."""
+    result = {"id": rid}
+    try:
+        name = str(request.get("interface", "")).strip()
+        result.update(interface_info(name))
+        result["ok"] = True
+    except Exception as exc:
+        result["ok"] = False
+        result["error"] = str(exc)
+    write_relay_response(INTERFACE_RESPONSE, result, INTERFACE_REQUEST)
+
+
+def run_pivot(request, rid):
+    """Report tunnel subnets that a successful Ligolo session can reach."""
+    result = {"id": rid}
+    try:
+        result["networks"] = discover_pivot_networks(request.get("hint", ""))
+        result["ok"] = True
+    except Exception as exc:
+        result["ok"] = False
+        result["error"] = str(exc)
+    write_relay_response(PIVOT_RESPONSE, result, PIVOT_REQUEST)
+
+
 def run_model(request, rid):
     result = {"id": rid}
     try:
@@ -294,6 +397,8 @@ def watch_requests():
     last_id = None
     last_model_id = None
     last_dns_id = None
+    last_interface_id = None
+    last_pivot_id = None
     while True:
         consume_stop_request()
         try:
@@ -325,6 +430,26 @@ def watch_requests():
                 threading.Thread(target=run_dns, args=(request, rid), daemon=True).start()
         except Exception:
             pass
+        try:
+            with open(INTERFACE_REQUEST, "r", encoding="utf-8") as handle:
+                request = json.load(handle)
+            rid = request.get("id")
+            if rid and rid != last_interface_id:
+                last_interface_id = rid
+                threading.Thread(target=run_interface,
+                                 args=(request, rid), daemon=True).start()
+        except Exception:
+            pass
+        try:
+            with open(PIVOT_REQUEST, "r", encoding="utf-8") as handle:
+                request = json.load(handle)
+            rid = request.get("id")
+            if rid and rid != last_pivot_id:
+                last_pivot_id = rid
+                threading.Thread(target=run_pivot,
+                                 args=(request, rid), daemon=True).start()
+        except Exception:
+            pass
         time.sleep(0.1)
 
 
@@ -339,7 +464,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = json.dumps({"ok": True, "port": PORT, "streaming": True,
-                           "model_relay": True, "app_files": APP_FILES}).encode()
+                           "model_relay": True, "dns_relay": True,
+                           "interface_relay": True, "pivot_relay": True,
+                           "app_files": APP_FILES}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

@@ -6,15 +6,18 @@ subprocess execution -> offline CVE hints -> feed output back -> repeat.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import threading
-from typing import Callable, List, Optional
+from collections import deque
+from typing import Callable, Dict, List, Optional
 
-from . import audit, cve, history, interfaces, playbooks, scope, tools, validator
+from . import (audit, bridge_ipc, cve, history, interfaces, playbooks, scope,
+               tools, validator)
 from .opencode_client import OpenCodeClient, OpenCodeError
 
 TOOL_PATHS = (
@@ -40,6 +43,35 @@ FULL_CHAIN_KEYWORDS = (
     "full chain", "all tools", "every tool", "complete chain", "run everything",
 )
 
+# The root commands are the deterministic starting nodes. Each branch below is
+# selected from actual tool output, never from the model, and every generated
+# command goes through the same validator as a root command.
+FULL_CHAIN_TREE = {
+    "root": FULL_CHAIN,
+    "on_open_port": "service-specific nmap/httpx/nuclei/katana/ffuf follow-ups",
+    "on_vulnerability": "sqlmap/nuclei validation of the reported finding",
+    "on_ligolo_connect": "scope-gated nmap of the discovered tunnel subnet",
+}
+MAX_FOLLOWUPS = 12
+MAX_CHAIN_STEPS = 24
+WEB_PORTS = frozenset({80, 443, 8080, 8443, 8000, 8008, 8888, 3000, 5000,
+                       7000, 9000, 9443})
+HTTPS_PORTS = frozenset({443, 8443, 9443})
+WEB_SERVICES = frozenset({"http", "https", "www", "apache", "nginx", "iis"})
+PORT_RE = re.compile(r"(?mi)^\s*(\d{1,5})/(tcp|udp)\s+open(?:\s+(\S+))?")
+GENERIC_PORT_RE = re.compile(r"(?i)\bport\s+(\d{1,5})\b")
+CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[^\s<>\"'\x00-\x1f]+")
+DOMAIN_RE = re.compile(r"\b(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b")
+LIGOLO_OK_MARKERS = (
+    "connection established", "connected", "interface tun", "tun0",
+    "agent connected", "authenticated", "listening on",
+)
+LIGOLO_BAD_MARKERS = (
+    "connection error", "connection refused", "connect: connection refused",
+    "failed to connect", "initial connection failed", "level=fatal",
+)
+
 PLAN_PROMPT = """Wraith authorized-planning mode. Target IP: {target}. Scope: {scope}.
 Tools available: {schemas}
 Return a short numbered list of 1-4 commands using ONLY nmap, nikto, hydra, chisel, sqlmap, responder-ng, subfinder, httpx, nuclei, ffuf, katana or ligolo-ng.
@@ -51,7 +83,7 @@ Target IP: {target}. Scope: {scope}. Tools: {schemas}
 Previous steps:
 {history}
 Reply with EXACTLY ONE command from (nmap, nikto, hydra, chisel, sqlmap, responder-ng, subfinder, httpx, nuclei, ffuf, katana, ligolo-ng) using the literal target IP.
-For responder-ng use -I <interface> -i <literal target IP> -A -v and no other flags.
+For responder-ng use -I <interface> -i <local interface IP> -A -v; the bridge verifies and rewrites that local bind address.
 No prose, no fences, no pipes/redirects/shell operators. If the objective is done, reply DONE."""
 
 COMMAND_RE = re.compile(
@@ -98,6 +130,9 @@ class Agent:
         self.client = client or OpenCodeClient(relay_dir=base_dir)
         self.history_lines: List[str] = []
         self.executed: List[str] = []
+        self.followups_seen: set = set()
+        self.followup_count = 0
+        self.chain_steps = 0
 
     def emit(self, level: str, message: str, silent: bool = False, **detail) -> None:
         line = "[{}] {}".format(level.upper(), message)
@@ -132,12 +167,12 @@ class Agent:
         # Web objectives and explicit "full chain" objectives must complete the
         # whole chain locally through the bridge, never depend on model turns.
         if wants_full_chain or playbook_name == "quick_web":
-            self.emit("info", "full chain selected (no LLM tokens)")
+            self.emit("info", "full chain selected (dynamic decision tree; no LLM tokens)")
             commands = self._full_chain(target)
             if self.dry_run:
                 self._preview(commands, target)
             else:
-                self._sequential(commands, target)
+                self._run_chain(commands, target)
             return
 
         if steps:
@@ -182,20 +217,34 @@ class Agent:
     def _full_chain(target: str) -> List[str]:
         return [step.format(target=target) for step in FULL_CHAIN]
 
-    @staticmethod
-    def _responder_command(command: str) -> Optional[tuple]:
-        """Return ``(command, interface)``; ``None`` means no usable interface."""
+    def _responder_command(self, command: str) -> Optional[tuple]:
+        """Return ``(command, interface, info)`` for a safe local bind.
+
+        ``-i/-e`` is Responder-NG's local address. The root bridge supplies the
+        real IPv4 of the selected interface; the remote target is never bound.
+        ``None`` means the step must be skipped without failing the chain.
+        """
         try:
             argv = shlex.split(command)
         except ValueError:
-            return (command, "")
+            return (command, "", {})
         if not argv or os.path.basename(argv[0]) != "responder-ng":
-            return (command, "")
+            return (command, "", {})
         chosen, _ = interfaces.choose_interface()
         if not chosen:
+            self.emit("warn", "responder-ng skipped: no usable interface",
+                      command=command, allowed=False)
             return None
-        prepared = interfaces.with_interface(argv, str(chosen["name"]))
-        return " ".join(shlex.quote(part) for part in prepared), str(chosen["name"])
+        name = str(chosen["name"])
+        try:
+            info = bridge_ipc.interface_ip(name, base_dir=self.base_dir)
+        except Exception as exc:
+            self.emit("warn", "responder-ng skipped: {}".format(exc),
+                      command=command, allowed=False)
+            return None
+        prepared = interfaces.with_interface(argv, name)
+        prepared = interfaces.with_responder_ip(prepared, str(info["address"]))
+        return " ".join(shlex.quote(part) for part in prepared), name, info
 
     def _remaining_chain(self, target: str) -> List[str]:
         """Chain tools that have not run yet, identified by executable name."""
@@ -209,28 +258,249 @@ class Agent:
         if not remaining:
             return
         self.emit("warn", "{}; continuing full chain locally".format(reason))
-        self._sequential(remaining, target, start_step=step + 1)
+        self._run_chain(remaining, target, start_step=step + 1)
+
+    def _run_chain(self, commands: List[str], target: str,
+                   start_step: int = 1) -> None:
+        """Run root commands and their immediate, bounded decision branches."""
+        pending = deque((command, 0) for command in commands)
+        self.followups_seen.update(commands)
+        step = start_step
+        while pending:
+            if self.stop_event.is_set():
+                self.emit("info", "stop requested")
+                return
+            if self.chain_steps >= MAX_CHAIN_STEPS:
+                self.emit("warn", "chain step limit reached; stopping branches")
+                return
+            command, depth = pending.popleft()
+            if command in self.executed:
+                continue
+            self.chain_steps += 1
+            output = self._execute_step(command, target, step)
+            step += 1
+            if output is None:
+                return
+            branches = self._followups_for(output, target, depth, command)
+            if not branches:
+                continue
+            tool = (command.split() or ["?"])[0]
+            self.emit("decision",
+                      "step {}: {} follow-up branch(es) from {}".format(
+                          step - 1, len(branches), tool),
+                      command=command, allowed=True, target=target)
+            immediate: List[tuple] = []
+            for branch in branches:
+                if self.stop_event.is_set():
+                    self.emit("info", "stop requested")
+                    return
+                if branch in self.followups_seen:
+                    continue
+                if self.followup_count >= MAX_FOLLOWUPS:
+                    self.emit("warn", "follow-up limit reached; skipping {}".format(branch),
+                              command=branch, allowed=False, target=target)
+                    break
+                self.followups_seen.add(branch)
+                self.followup_count += 1
+                immediate.append((branch, depth + 1))
+            pending.extendleft(reversed(immediate))
+        self.emit("info", "dynamic chain complete")
+
+    @staticmethod
+    def _ports_from_output(output: str) -> Dict[tuple, str]:
+        ports: Dict[tuple, str] = {}
+        for match in PORT_RE.finditer(output):
+            port = int(match.group(1))
+            protocol = match.group(2).lower()
+            if 1 <= port <= 65535:
+                ports[(port, protocol)] = (match.group(3) or "").lower()
+        for match in GENERIC_PORT_RE.finditer(output):
+            port = int(match.group(1))
+            if 1 <= port <= 65535:
+                ports.setdefault((port, "tcp"), "")
+        return ports
+
+    @staticmethod
+    def _candidate_urls(output: str) -> List[str]:
+        urls: List[str] = []
+        for raw in URL_RE.findall(output):
+            url = raw.rstrip(".,);:]'\"")
+            if "FUZZ" in url or url in urls:
+                continue
+            urls.append(url)
+        return urls
+
+    @staticmethod
+    def _ligolo_connected(output: str) -> bool:
+        lowered = output.lower()
+        if any(marker in lowered for marker in LIGOLO_BAD_MARKERS) and not any(
+                marker in lowered for marker in ("connection established",
+                                                 "agent connected",
+                                                 "authenticated")):
+            return False
+        return any(marker in lowered for marker in LIGOLO_OK_MARKERS)
+
+    def _pivot_target(self, item: Dict[str, object], target: str) -> Optional[str]:
+        """Choose one internal host only when its subnet is explicitly in scope."""
+        try:
+            network = ipaddress.ip_network(str(item.get("network") or ""), strict=False)
+        except ValueError:
+            return None
+        if network.version != 4:
+            return None
+        candidates: List[str] = []
+        address = str(item.get("address") or "")
+        if address:
+            candidates.append(address)
+        candidates.append(str(network.network_address + (1 if network.num_addresses > 2 else 0)))
+        for allowed in self.networks:
+            if allowed.version != 4 or not allowed.overlaps(network):
+                continue
+            start = max(allowed.network_address, network.network_address)
+            candidates.append(str(start))
+            if network.num_addresses > 2:
+                candidates.append(str(start + 1))
+        for candidate in candidates:
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if candidate == target:
+                continue
+            if not scope.is_allowed(candidate, self.networks):
+                continue
+            ok, _, _, _ = validator.validate("nmap -sV -T4 " + candidate, self.networks)
+            if ok:
+                return candidate
+        self.emit("decision",
+                  "pivot subnet {} is outside authorized scope; skipped".format(network),
+                  allowed=False, target=target)
+        return None
+
+    def _add_branch(self, branches: List[str], command: str, target: str) -> None:
+        if not command or command in branches or command in self.followups_seen:
+            return
+        ok, reason, _, _ = validator.validate(command, self.networks)
+        if ok:
+            branches.append(command)
+            return
+        self.emit("decision", "follow-up rejected: {} :: {}".format(reason, command),
+                  command=command, allowed=False, target=target)
+
+    def _followups_for(self, output: str, target: str, depth: int = 0,
+                       command: str = "") -> List[str]:
+        """Build deterministic follow-ups from actual tool output."""
+        if self.stop_event.is_set() or not output:
+            return []
+        tool = (command.split() or [""])[0]
+        branches: List[str] = []
+        ports = self._ports_from_output(output)
+        web_ports = sorted({port for (port, protocol), service in ports.items()
+                            if protocol == "tcp" and
+                            (port in WEB_PORTS or service in WEB_SERVICES or
+                             "http" in service)})
+
+        for port in web_ports[:2]:
+            scheme = "https" if port in HTTPS_PORTS else "http"
+            base = "{}://{}:{}".format(scheme, target, port)
+            self._add_branch(branches, "httpx -u " + base, target)
+            self._add_branch(branches, "nuclei -u {} -severity critical,high".format(base),
+                             target)
+            self._add_branch(branches, "katana -u " + base, target)
+        if web_ports and depth == 0:
+            port = web_ports[0]
+            scheme = "https" if port in HTTPS_PORTS else "http"
+            self._add_branch(
+                branches,
+                "ffuf -u {}://{}:{}/FUZZ -w /usr/share/wordlists/rockyou.txt "
+                "-maxtime 45 -t 20".format(scheme, target, port),
+                target,
+            )
+
+        for (port, protocol), service in ports.items():
+            if protocol != "tcp":
+                continue
+            if port not in (21, 22) and service not in ("ssh", "ftp"):
+                continue
+            self._add_branch(branches, "nmap -sV -p {} {}".format(port, target), target)
+            if port == 21 and re.search(r"anonymous|login", output, re.IGNORECASE):
+                self._add_branch(
+                    branches,
+                    "hydra -l anonymous -p anonymous -t 4 {} ftp".format(target),
+                    target,
+                )
+            if port == 22 and re.search(r"weak|default|CVE-", output, re.IGNORECASE):
+                self._add_branch(
+                    branches,
+                    "hydra -l root -P /usr/share/wordlists/john.lst -t 4 {} ssh".format(target),
+                    target,
+                )
+
+        sql_port = web_ports[0] if web_ports else 80
+        sql_scheme = "https" if sql_port in HTTPS_PORTS else "http"
+        if re.search(r"sql\s*injection|sqli|union\s+select|blind\s+sql",
+                     output, re.IGNORECASE):
+            self._add_branch(
+                branches,
+                "sqlmap -u {}://{}:{}/ --batch --level=1".format(
+                    sql_scheme, target, sql_port),
+                target,
+            )
+        if CVE_RE.search(output) or re.search(
+                r"\b(vulnerable|vulnerability|exploit)\b", output, re.IGNORECASE):
+            self._add_branch(
+                branches,
+                "nuclei -u http://{} -severity critical,high".format(target),
+                target,
+            )
+
+        for url in self._candidate_urls(output)[:3]:
+            self._add_branch(branches, "httpx -u " + url, target)
+        if tool == "subfinder":
+            for domain in DOMAIN_RE.findall(output)[:3]:
+                self._add_branch(branches, "httpx -u http://" + domain, target)
+
+        if tool == "ligolo-ng" and self._ligolo_connected(output):
+            self.emit("decision", "ligolo connected; checking route-scoped pivot subnets",
+                      command=command, allowed=True, target=target)
+            try:
+                networks = bridge_ipc.pivot_networks(base_dir=self.base_dir)
+            except Exception as exc:
+                self.emit("warn", "pivot discovery unavailable: {}".format(exc),
+                          command=command, allowed=False, target=target)
+                networks = []
+            if not networks:
+                self.emit("info", "ligolo connected but no tunnel subnet was discovered")
+            for item in networks:
+                pivot = self._pivot_target(item, target)
+                if pivot:
+                    self._add_branch(branches, "nmap -sV -T4 " + pivot, target)
+        return branches
 
     def _preview(self, commands: List[str], target: str) -> None:
+        self.emit("info", "dynamic follow-ups are selected from live tool output")
         for index, original in enumerate(commands, 1):
             prepared = self._responder_command(original)
             if prepared is None:
                 self.emit(
                     "blocked",
-                    "{}/{} {} -> responder-ng skipped: no usable interface".format(
+                    "{}/{} {} -> responder-ng skipped: no usable local interface".format(
                         index, len(commands), original),
                     command=original, allowed=False, target=target,
                 )
                 continue
-            command, interface = prepared
+            command, interface, info = prepared
+            local_ip = str(info.get("address") or "")
             if interface:
                 self.emit(
                     "info",
-                    "{}/{} responder-ng interface check: {} (single-interface mode)".format(
-                        index, len(commands), interface),
+                    "{}/{} responder-ng local bind: {} {} (remote target not bound)".format(
+                        index, len(commands), interface, local_ip),
                     command=command, allowed=True, target=target,
                 )
-            ok, reason, argv, _ = validator.validate(command, self.networks)
+            ok, reason, argv, _ = validator.validate(
+                command, self.networks,
+                responder_local_ip=local_ip or None, remote_target=target)
             if ok and argv != shlex.split(command):
                 self.emit(
                     "info",
@@ -306,19 +576,22 @@ class Agent:
         if prepared is None:
             self.emit(
                 "warn",
-                "step {}: responder-ng skipped: no usable interface; continuing chain".format(step),
+                "step {}: responder-ng skipped: no usable local interface; continuing chain".format(step),
                 command=original, allowed=False, target=target,
             )
             return ""
-        command, interface = prepared
+        command, interface, info = prepared
+        local_ip = str(info.get("address") or "")
         if interface:
             self.emit(
                 "info",
-                "step {}: responder-ng interface check: {} (single-interface mode)".format(
-                    step, interface),
+                "step {}: responder-ng local bind: {} {} (remote target not bound)".format(
+                    step, interface, local_ip),
                 command=command, allowed=True, target=target,
             )
-        ok, reason, argv, _ = validator.validate(command, self.networks)
+        ok, reason, argv, _ = validator.validate(
+            command, self.networks,
+            responder_local_ip=local_ip or None, remote_target=target)
         if not ok:
             self.emit("blocked", "step {} rejected: {} :: {}".format(step, reason, command),
                       command=command, allowed=False, target=target)
